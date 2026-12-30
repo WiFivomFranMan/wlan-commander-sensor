@@ -1,0 +1,718 @@
+#!/usr/bin/python3
+"""Keep a USB-powered board (Cubie A7Z/A7S, NanoPi Zero2, Raspberry Pi 4) inside what its source can supply.
+
+Board differences live in BOARDS. The notes below describe the A7Z; the others' are at
+NANOPI and PI4. Every other board: no effect.
+
+The A7Z takes power only on its USB-C 2.0 port, and that port has no way to ask how much the
+source can give: CC1/CC2 are fixed 5.1 kohm pull-downs and there is no PD controller. So the
+budget is inferred instead of negotiated.
+
+Measured on a phone with a BE200 fitted, at about 5.07 V: idle 305 mA,
+BE200 capturing 368 mA, all eight cores at 1.4 GHz 615 mA, at 1.6 GHz 721 mA, uncapped above
+1.1 A. At that point the phone switched its output off, with no sag first, and left it off until
+the cable was re-plugged. An iPhone gives accessories about 4.5 W. With the kernel's default
+governor, the drivers loading at udev coldplug were enough to trip it about 8 s into boot.
+
+  early   Before udevd: every CPU policy to powersave (416 MHz), so the coldplug burst cannot
+          trip a phone. Runs before the source is known.
+  run     After boot: picks a profile, applies it, and follows changes.
+            phone  schedutil, every policy capped at PHONE_CAP_KHZ
+            full   schedutil, uncapped
+          /data/settings/power-profile may hold "phone" or "full" to pin one; anything else
+          (or no file) is "auto". Only the power port's own UDC (the MUSB) counts as a host
+          that powers the board: a phone on USB-C 3 is fed by the board, not the reverse.
+            a USB host configured the gadget, named like a computer -> full
+            a USB host configured the gadget, anything else     -> phone (phones are hosts)
+            a PD host took the data role on USB-C 3              -> full (a power bank or charger)
+            D- held low by a host that has not connected        -> phone (a locked iPhone)
+            D+ and D- high: no host pull-downs                   -> full (a charger)
+          (D+/D- are read only while the gadget is bound to the power port; afterwards the
+          last reading stands, since that port is the only power input)
+            line state unreadable, no host within HOST_WAIT_S   -> full (the old inference)
+          The USB-C 3 rule is for this setup: a phone on USB-C 3, fed by the board, and a power
+          bank on USB-C 2.0. Such a bank can read like a locked iPhone (D+1
+          D-0, ISCR 0x4703F000), so the lines cannot tell them apart. A phone that powers the
+          board does so on USB-C 2.0 and cannot also be the host on USB-C 3, so a host there
+          means USB-C 2.0 holds something else. It applies as soon as the swap completes
+          (data_role "[device]"), before iOS configures the gadget, and the lost-power marker
+          still catches a bank that cannot keep up.
+          The line state is the USB PHY's own reading of D+/D- (ISCR bits 26/27, with its weak
+          pull-ups on), the test Allwinner's vendor UDC driver makes in get_dp_dm_status_normal.
+          A host holds both lines down with 15 kohm; a charger shorts or biases them and has no
+          pull-downs. PD brick D+1 D-1; iPhone unlocked and connected D+0
+          D-0; iPhone locked, refusing the accessory, D+1 D-0. A cable without data lines reads as
+          a charger, which is why the lost-power marker stays:
+          a boot that lifted the cap without a host writes its boot id to MARKER and removes it
+          after STABLE_S, or when the service is stopped (a clean shutdown or reboot, which a
+          power cut never is). Finding another boot's id there means that boot lost power at
+          full speed, so this boot stays at phone. Unless it only crashed: the board's hardware
+          clock starts from zero when the power goes, and runs on through a crash or a watchdog
+          restart (A7Z: 3.2 days, through three of them). MARKER holds its reading
+          too, and a clock that never went back excuses the sudden end, once in a row: a board
+          with a clock battery would excuse every one.
+  status  Print the current profile.
+  host-power charging|battery
+          Called by the app over SSH on every status poll. A host that reports it is charging
+          is being fed by a charger, and a USB-C splitter or powered hub shares that charger
+          with the A7Z, so the cap lifts.
+          The report expires after HOST_POWER_FRESH_S, and a boot that lost power after
+          lifting the cap ignores it. On iPhone "charging" does not say from where: one on a
+          wireless charger that also powers the A7Z by cable would look the same.
+  host-power full-speed
+          The app's "Full speed on this phone" switch, remembered in the app on that phone. The
+          cap lifts, but image updates stay refused: the phone is still the supply. Accepted
+          only over the sensor's own USB network, because a phone on the LAN is not the one
+          powering the board. It holds until that phone says otherwise or the power is cut (/run
+          is empty after a boot), as the port's source cannot change without that.
+          It is taken back when it goes wrong. The app repeats the choice after every reconnect,
+          so a board the phone cannot feed would otherwise restart, lift the cap and restart
+          again. While the choice is in force FULL_SPEED_BOOT holds this boot's id; a later boot
+          that finds it lost power at full speed, which needs no log to have survived. A Pi 4
+          also reports low voltage while it is still running. Either one writes FULL_SPEED_OFF,
+          and from then on the repeated choice is ignored. A pulled cable leaves the same mark
+          as a phone that cut the power, so the app says the power was lost, not whose fault it was.
+  host-power full-speed-again
+          The owner turned the switch on after that. Sent once per press, never repeated.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import sys
+import time
+from types import SimpleNamespace
+
+POLICIES = Path('/sys/devices/system/cpu/cpufreq')
+UDC = Path('/sys/class/udc')
+POWER_UDC = 'musb-hdrc'   # the USB-C 2.0 power port; USB-C 3's dwc3 UDC is 6a00000.usb
+GADGETS = Path('/sys/kernel/config/usb_gadget')
+TYPEC = Path('/sys/class/typec')
+LEASES = Path('/var/lib/systemd/network/dhcp-server-lease/usb0')
+SETTING = Path('/data/settings/power-profile')
+MARKER = Path('/data/settings/power-uncapped-boot')
+FULL_SPEED_BOOT = Path('/data/settings/power-full-speed-boot')
+FULL_SPEED_OFF = Path('/data/settings/power-full-speed-off')
+FULL_SPEED_OFF_SHOWN = Path('/run/wc-power/full-speed-off')   # a copy `status` may read: /data/settings is root's
+STATE = Path('/run/wc-power/profile.json')
+PROC = Path('/proc')
+HOST_POWER = Path('/run/wc-power/host-power.json')
+HOST_POWER_FRESH_S = 120
+HOST_POWER_STATES = ('charging', 'battery', 'full-speed', 'full-speed-again')
+USB_ADDRESS = '198.18.42.1'   # 20-usb0.network; only the USB host reaches the login on it
+PHONE_CAP_KHZ = 1404000
+HOST_WAIT_S = 45
+STABLE_S = 600
+POLL_S = 5
+USB_PHY = b'allwinner,sun55i-a523-usb-phy'   # its first reg is phy_ctrl; ISCR is at offset 0
+COMPUTER = re.compile(r'macbook|imac|mac-?mini|mac-?studio|mac-?pro', re.IGNORECASE)
+# Windows' own default names too, on the board that runs off any computer's port.
+MAC_OR_WINDOWS = re.compile(COMPUTER.pattern + r'|^(desktop|laptop)-', re.IGNORECASE)
+CPUS = Path('/sys/devices/system/cpu')
+EXTCON = Path('/sys/class/extcon')
+HWMON = Path('/sys/class/hwmon')
+KMSG = Path('/dev/kmsg')
+CLOCK = Path('/sys/class/rtc/rtc0/since_epoch')
+LOW_VOLTAGE = b'Undervoltage detected'   # raspberrypi-hwmon asks the firmware every 2 s and logs this
+
+A7Z = SimpleNamespace(name='a7z', power_udc=POWER_UDC, cap_khz=PHONE_CAP_KHZ, phone_cpus=None,
+                      ceiling_khz=None, governor='schedutil', computer=COMPUTER,
+                      one_port=False, early=True, phone_updates=False)
+# NanoPi Zero2: one USB-C port, for power and data both, on the dwc3 UDC.
+#
+# Measured on a phone with a WCN7850, transfers running: four
+# busy cores with the radio working reset the board within a second, even at 1.2 GHz, the
+# lowest speed. Two busy cores held while it listened, so the phone profile limits cores as well
+# as speed. Two busy cores plus a transmitting (managed) scan can still reset it, and ath12k
+# applies a transmit power limit only once associated, so nothing here covers that. The phone reports
+# no overcurrent and keeps its port on: the supply dips and the board resets, and the card has no PCIe link until the power is really removed.
+#
+# The USB PHY's own charger detection tells a dedicated charger (DCP=1) from a data port
+# (SDP or CDP), and no phone presents itself as a DCP, so that reading is trusted outright:
+# no lost-power marker, or unplugging a wall-powered sensor would cap its next boot. A
+# power-only cable also reads as SDP, so SDP alone proves nothing until a host connects.
+# ceiling_khz is the 1.8 GHz safety limit wc-board-setup applies; lifting the phone cap must
+# not lift that.
+NANOPI = SimpleNamespace(name='nanopi', power_udc='fe500000.usb', cap_khz=1200000, phone_cpus=2,
+                         ceiling_khz=1800000, governor='ondemand', computer=MAC_OR_WINDOWS,
+                         one_port=True, early=True, phone_updates=False)
+# Raspberry Pi 4B and WLAN Pi R4: one USB-C port, for power and data both, on the dwc2 UDC.
+#
+# Measured on a phone with an MT7925U adapter scanning: four busy cores
+# at 1.5 GHz gave a low-voltage alarm and the board restarted; at 1.0 GHz the same load held.
+# Without a card, or with an MT7921U, four cores at 1.5 GHz held. The speed is enough, so every
+# core stays online. One phone model lost the board as either card started, at light load: no
+# speed limit covers that.
+#
+# There is no charger detection, so a wall supply is inferred when no host connects. A board
+# fed through its header or a PoE HAT cannot be told from one fed by the phone on its USB-C
+# port, and is limited too; the app's switch or SETTING lifts it.
+#
+# early is off: a phone starts this board at the default speed, A9000 included, and most
+# boards here have a wall supply that should not slow every boot. phone_updates keeps image
+# updates working from a phone's cable, as they did before this board had a profile.
+PI4 = SimpleNamespace(name='pi4', power_udc='fe980000.usb', cap_khz=1000000, phone_cpus=None,
+                      ceiling_khz=None, governor='ondemand', computer=MAC_OR_WINDOWS,
+                      one_port=True, early=False, phone_updates=True)
+BOARDS = {b'radxa,cubie-a7z': A7Z, b'radxa,cubie-a7s': A7Z, b'friendlyarm,nanopi-zero2': NANOPI,
+          b'raspberrypi,4-model-b': PI4}
+BOARD = A7Z
+
+
+def detect_board():
+    """This board's entry in BOARDS, or None on a board this service leaves alone."""
+    try:
+        compatibles = Path('/proc/device-tree/compatible').read_bytes().split(b'\0')
+    except OSError:
+        return None
+    return next((BOARDS[name] for name in compatibles if name in BOARDS), None)
+
+
+def policies():
+    return sorted(POLICIES.glob('policy*'))
+
+
+def write(path, value):
+    try:
+        path.write_text(str(value))
+    except OSError as error:
+        print(f'wc-power-profile: {path}: {error}', file=sys.stderr, flush=True)
+
+
+def early():
+    board = detect_board()
+    if board and board.early:
+        for policy in policies():
+            write(policy / 'scaling_governor', 'powersave')
+    return 0
+
+
+def setting():
+    try:
+        value = SETTING.read_text().strip()
+    except OSError:
+        return 'auto'
+    return value if value in ('phone', 'full') else 'auto'
+
+
+def boot_id():
+    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
+def gadget_links():
+    """{'power': bool, 'data': bool}: whether a host has configured the gadget on the
+    USB-C 2.0 power port (the MUSB) or on USB-C 3 (any other UDC)."""
+    links = {'power': False, 'data': False}
+    for udc in UDC.glob('*'):
+        try:
+            configured = (udc / 'state').read_text().strip() == 'configured'
+        except OSError:
+            continue
+        links['power' if udc.name.startswith(BOARD.power_udc) else 'data'] |= configured
+    return links
+
+
+def gadget_on_power_port():
+    """Whether the gadget is bound to the power port's UDC. Only then does its PHY read
+    D+/D- meaningfully: once usb-gadget moves to USB-C 3 the MUSB idles and the lines read
+    low."""
+    for udc in GADGETS.glob('*/UDC'):
+        try:
+            if udc.read_text().strip().startswith(BOARD.power_udc):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def data_host():
+    """Whether a PD host has taken the data role on a Type-C port (USB-C 3): the port reads
+    "[device]" once wc-typec-device-role's Data Role Swap, or the partner's, completes."""
+    for role in TYPEC.glob('port*/data_role'):
+        try:
+            if '[device]' in role.read_text():
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def host(links=None):
+    """Whether a USB host on the power port has configured the gadget, and the DHCP hostname
+    it gave. A host on USB-C 3 draws its power from the board, so it says nothing here."""
+    configured = (links or gadget_links())['power']
+    name = None
+    if configured:
+        try:
+            leases = json.loads(LEASES.read_text())
+            if leases.get('BootID', '').replace('-', '') == boot_id().replace('-', ''):
+                names = [lease.get('Hostname') for lease in leases.get('Leases', []) if lease.get('Hostname')]
+                name = names[-1] if names else None
+        except (OSError, ValueError, AttributeError):
+            pass
+    return configured, name
+
+
+def iscr_lines(value):
+    """'host', 'charger' or None from an ISCR value: VBUS present (bit 25), then D- (bit 27)."""
+    if not value >> 25 & 1:
+        return None
+    if not value >> 27 & 1:
+        return 'host'
+    return 'charger' if value >> 26 & 1 else None
+
+
+def lines():
+    """The power port's D+/D- verdict, or None when the PHY cannot be read."""
+    import mmap
+    try:
+        for node in Path('/proc/device-tree/soc').glob('phy@*'):
+            if USB_PHY not in (node / 'compatible').read_bytes().split(b'\0'):
+                continue
+            address = int.from_bytes((node / 'reg').read_bytes()[:4], 'big')
+            page = address & ~(mmap.PAGESIZE - 1)
+            fd = os.open('/dev/mem', os.O_RDONLY | os.O_SYNC)
+            try:
+                with mmap.mmap(fd, mmap.PAGESIZE, mmap.MAP_SHARED, mmap.PROT_READ, offset=page) as region:
+                    # One aligned 32-bit load: a register must not be read byte by byte.
+                    words = memoryview(region).cast('I')
+                    try:
+                        return iscr_lines(words[(address - page) // 4])
+                    finally:
+                        words.release()
+            finally:
+                os.close(fd)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def charger_detected():
+    """Whether the USB PHY's charger detection found a dedicated charger (NanoPi; a Pi 4 has none)."""
+    for name in EXTCON.glob('extcon*/cable.*/name'):
+        try:
+            if name.read_text().strip() == 'DCP' and name.with_name('state').read_text().strip() == '1':
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def host_report():
+    """The app's last report, {'state': ..., 'at': ...}, or {}."""
+    try:
+        report = json.loads(HOST_POWER.read_text())
+        return report if isinstance(report, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def host_charging(now=None):
+    """Whether the app said, recently, that the connected host is charging."""
+    report = host_report()
+    try:
+        age = (time.time() if now is None else now) - float(report['at'])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return report.get('state') == 'charging' and 0 <= age <= HOST_POWER_FRESH_S
+
+
+def host_full_speed():
+    """Whether the phone that powers the board asked for full speed, and it has not gone wrong."""
+    return host_report().get('state') == 'full-speed' and full_speed_off() is None
+
+
+def full_speed_off():
+    """Why the full-speed choice is ignored: 'restarted', 'low-voltage' or None."""
+    try:
+        return FULL_SPEED_OFF.read_text().strip() or 'restarted'
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return 'restarted'   # unreadable is not permission
+
+
+def save(path, text):
+    """Write a small file so that a power cut leaves the old one or the new one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(text + '\n')
+    tmp.replace(path)
+
+
+def stop_full_speed(why):
+    save(FULL_SPEED_OFF, why)
+    FULL_SPEED_BOOT.unlink(missing_ok=True)
+    os.sync()
+    save(FULL_SPEED_OFF_SHOWN, why)
+    print(f'wc-power-profile: full speed turned off: {why}', flush=True)
+
+
+def check_last_boot(me):
+    """At service start: did an earlier boot lose power while the full-speed choice held?"""
+    try:
+        previous = FULL_SPEED_BOOT.read_text().strip()
+    except OSError:
+        previous = ''
+    why = full_speed_off()
+    if why is None and previous not in ('', me):
+        why = 'restarted'
+    if why:
+        stop_full_speed(why)
+
+
+class LowVoltage:
+    """Kernel low-voltage reports from now on. Boards without the sensor never report one."""
+
+    def __init__(self):
+        try:
+            self.fd = os.open(KMSG, os.O_RDONLY | os.O_NONBLOCK)
+            os.lseek(self.fd, 0, os.SEEK_END)
+        except OSError:
+            self.fd = None
+
+    def now(self):
+        """The alarm as it stands: it is logged only when it changes."""
+        for name in HWMON.glob('hwmon*/name'):
+            try:
+                if name.read_text().strip() == 'rpi_volt' and name.with_name('in0_lcrit_alarm').read_text().strip() == '1':
+                    return True
+            except OSError:
+                pass
+        return False
+
+    def logged(self):
+        while True:
+            try:
+                record = os.read(self.fd, 8192)
+            except BlockingIOError:
+                return False
+            except BrokenPipeError:
+                continue   # records were overwritten before this read; carry on with the next
+            except OSError:
+                return False
+            if not record:
+                return False
+            if LOW_VOLTAGE in record:
+                return True
+
+    def wait(self, seconds):
+        """Wait up to `seconds`; True as soon as low voltage is reported."""
+        end = time.monotonic() + seconds
+        if self.now():
+            return True
+        if self.fd is None:
+            time.sleep(seconds)
+            return False
+        poll = select.poll()
+        poll.register(self.fd, select.POLLIN)
+        while (left := end - time.monotonic()) > 0:
+            if poll.poll(left * 1000):
+                if self.logged():
+                    return True
+                time.sleep(min(0.2, max(0, end - time.monotonic())))   # a busy log must not spin this
+        return False
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+
+
+def over_usb(pid=None):
+    """Whether this command came over SSH on the sensor's USB address. sudo clears
+    SSH_CONNECTION, so read it from the processes that started this one."""
+    pid = os.getpid() if pid is None else pid
+    for _ in range(12):
+        if pid <= 1:
+            break
+        try:
+            environ = (PROC / str(pid) / 'environ').read_bytes()
+            stat = (PROC / str(pid) / 'stat').read_text()
+        except OSError:
+            break
+        for item in environ.split(b'\0'):
+            if item.startswith(b'SSH_CONNECTION='):
+                fields = item.decode(errors='replace').split('=', 1)[1].split()
+                return len(fields) == 4 and fields[2] == USB_ADDRESS
+        pid = int(stat.rsplit(')', 1)[1].split()[1])
+    return False
+
+
+def host_power(state):
+    if state not in HOST_POWER_STATES:
+        print('usage: wc-power-profile host-power ' + '|'.join(HOST_POWER_STATES), file=sys.stderr)
+        return 2
+    usb = over_usb()
+    if state.startswith('full-speed') and not usb:
+        print('wc-power-profile: full-speed is accepted only over USB', file=sys.stderr)
+        return 3
+    if state == 'battery' and not usb and host_full_speed():
+        return 0   # another phone, on the network: it does not speak for the one on the cable
+    if state == 'full-speed-again':
+        FULL_SPEED_OFF.unlink(missing_ok=True)
+        FULL_SPEED_OFF_SHOWN.unlink(missing_ok=True)
+        state = 'full-speed'
+    HOST_POWER.parent.mkdir(parents=True, exist_ok=True)
+    tmp = HOST_POWER.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'state': state, 'at': int(time.time())}) + '\n')
+    tmp.replace(HOST_POWER)
+    return 0
+
+
+def decide(pinned, configured, hostname, waited, prior_lost_power, line_state=None, charging=False,
+           data_host=False, full_speed=False):
+    """(profile, reason, source). source is what the board believes powers it:
+    phone, computer, charger or unknown. The app shows it in Device Details."""
+    if pinned != 'auto':
+        return pinned, f'pinned by {SETTING}', 'unknown'
+    if configured:
+        if hostname and BOARD.computer.search(hostname):
+            return 'full', f'USB host {hostname} is a computer', 'computer'
+        if charging and not prior_lost_power:
+            return 'full', f'USB host {hostname or "(no DHCP name yet)"} reports it is charging: a charger shares the bus', 'charger'
+        if full_speed:
+            return 'full', f'full speed was chosen in the app on USB host {hostname or "(no DHCP name yet)"}', 'phone'
+        return 'phone', f'USB host {hostname or "(no DHCP name yet)"} supplies the power', 'phone'
+    if data_host:
+        if prior_lost_power:
+            return 'phone', 'a host is on USB-C 3, but the previous boot lost power after lifting the cap', 'unknown'
+        return 'full', 'a USB host on USB-C 3 is fed by the board: a power bank or charger supplies USB-C 2.0', 'charger'
+    if line_state == 'dedicated':
+        return 'full', 'the USB port detects a dedicated charger', 'charger'
+    if line_state == 'host':
+        return 'phone', 'a USB host holds D- low but has not connected (a locked phone does this)', 'phone'
+    if line_state == 'charger':
+        if prior_lost_power:
+            return 'phone', 'D+/D- look like a charger, but the previous boot lost power after lifting the cap', 'unknown'
+        return 'full', 'D+ and D- read high with no host pull-downs: a charger supplies the power', 'charger'
+    if not waited:
+        return 'phone', 'waiting for a USB host', 'unknown'
+    if prior_lost_power:
+        return 'phone', 'the previous boot lost power after lifting the cap', 'unknown'
+    return 'full', f'no USB host in {HOST_WAIT_S} s: a charger supplies the power', 'charger'
+
+
+def limit_cpus(count):
+    """Keep the first `count` CPUs online, or all of them for None."""
+    for cpu in sorted(CPUS.glob('cpu[1-9]*/online')):
+        wanted = '0' if count and int(cpu.parent.name[3:]) >= count else '1'
+        try:
+            if cpu.read_text().strip() != wanted:
+                write(cpu, wanted)
+        except OSError:
+            pass
+
+
+def apply(profile):
+    """Set every policy; return the lowest ceiling applied when capped, else None."""
+    caps = []
+    if profile == 'phone' and BOARD.phone_cpus:
+        limit_cpus(BOARD.phone_cpus)
+    for policy in policies():
+        try:
+            available = [int(v) for v in (policy / 'scaling_available_frequencies').read_text().split()]
+            top = int((policy / 'cpuinfo_max_freq').read_text())
+        except (OSError, ValueError):
+            continue
+        if BOARD.ceiling_khz:
+            top = max([f for f in available if f <= BOARD.ceiling_khz], default=min(available))
+        ceiling = top
+        if profile == 'phone':
+            eligible = [f for f in available if f <= BOARD.cap_khz]
+            ceiling = max(eligible) if eligible else min(available)
+        # Lower the ceiling before leaving powersave, never after.
+        write(policy / 'scaling_max_freq', ceiling)
+        write(policy / 'scaling_governor', BOARD.governor)
+        if ceiling < top:
+            caps.append(ceiling)
+    if profile != 'phone' and BOARD.phone_cpus:
+        limit_cpus(None)
+    return min(caps) if caps else None
+
+
+def publish(profile, reason, source, cap_khz, usb_link=None, full_speed=None):
+    """The app reads this through `wc-power-profile status`. Keep existing keys
+    stable; add new ones rather than renaming. updates_allowed is what wc-update's
+    install power check decides from the same file: a phone's supply browned the
+    board out during an image transfer, so updates wait for a charger or a Mac, except on a
+    board with phone_updates.
+    phone_full_speed is null unless a phone powers the board under automatic control, then
+    whether its full-speed choice is in force; the app shows its switch only then. `status` adds
+    phone_full_speed_off beside it: why the sensor stopped honouring that choice, or null.
+    usb_link names the port a host configured the gadget on: usb-c-2, usb-c-3, usb-c (a
+    board with one port) or null."""
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'profile': profile, 'reason': reason, 'since': int(time.time()),
+                               'phone_cap_khz': BOARD.cap_khz, 'source': source,
+                               'cap_khz': cap_khz,
+                               'updates_allowed': BOARD.phone_updates or (profile == 'full' and source != 'phone'),
+                               'phone_full_speed': full_speed,
+                               'usb_link': usb_link}) + '\n')
+    tmp.replace(STATE)
+
+
+def clock():
+    """Seconds on the board's own clock, or None where it has none that runs."""
+    try:
+        return int(CLOCK.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def last_end(me):
+    """How the boot before this one ended while at full speed on an inferred charger:
+    None (properly, or it was not), 'crashed' (the power stayed on) or 'lost'."""
+    try:
+        boot, *rest = MARKER.read_text().split()
+    except (OSError, ValueError):
+        return None
+    if boot == me:
+        return None
+    now = clock()
+    if len(rest) == 1 and rest[0].isdigit() and now is not None:
+        if now - float((PROC / 'uptime').read_text().split()[0]) >= int(rest[0]):
+            return 'crashed'
+    return 'lost'
+
+
+def follow_marker(inferred, was_inferred, uncapped_since, me, excused=False):
+    """Keep MARKER for a boot running at full speed on an inferred charger, so that if the
+    inference is wrong the next boot knows. Returns the new uncapped_since. The file is
+    written only on entering that state: usb_link and the reason change with every USB-C 3
+    link flap (an idle iPhone drops and retakes the link about once a minute),
+    and rewriting /data on each would also restart the STABLE_S clock, or recreate the
+    marker after STABLE_S had cleared it."""
+    if not inferred:
+        MARKER.unlink(missing_ok=True)
+        return None
+    if not was_inferred:
+        # "again": the end before this one was excused, so the next sudden one is not.
+        MARKER.write_text(' '.join([me, str(clock() or '-'), *(['again'] if excused else [])]) + '\n')
+        os.sync()
+        return time.monotonic()
+    return uncapped_since
+
+
+def clean_stop(*_):
+    """SIGTERM: systemd is stopping the service, so this boot did not lose power. Without
+    this, a reboot within STABLE_S of lifting the cap would read as a power cut and cap the
+    next boot."""
+    MARKER.unlink(missing_ok=True)
+    FULL_SPEED_BOOT.unlink(missing_ok=True)
+    os.sync()
+    sys.exit(0)
+
+
+def one_port_source(configured, hostname, seen_host, dedicated):
+    """(configured, hostname, seen_host, line_state) for a board with a single USB-C port.
+
+    seen_host is None, or (hostname,) once a host has connected this boot. The port is also
+    the power input, so its source cannot change without a power cut: a host that drops the
+    link (a phone switching USB mode, a computer asleep) is still what powers the board."""
+    if dedicated and not configured:
+        return False, None, None, 'dedicated'
+    if configured or seen_host:
+        name = hostname or (seen_host[0] if seen_host else None)
+        return True, name, (name,), None
+    return False, None, None, None
+
+
+def run():
+    global BOARD
+    board = detect_board()
+    if board is None:
+        return 0
+    BOARD = board
+    signal.signal(signal.SIGTERM, clean_stop)
+    me = boot_id()
+    ended = last_end(me)
+    prior_lost_power = ended == 'lost'
+    if ended == 'crashed':
+        print('wc-power-profile: the last start ended suddenly, but the power stayed on', flush=True)
+    MARKER.unlink(missing_ok=True)
+    check_last_boot(me)
+    low_voltage = None   # watched only while the full-speed choice holds
+    start = time.monotonic()
+    current = None
+    cap_khz = None
+    uncapped_since = None
+    was_inferred = False
+    # USB-C 2.0 is the only power input, so its source cannot change without a power cut:
+    # the last reading taken while the gadget was bound there stays true after it moves.
+    line_state = None
+    seen_host = None
+    while True:
+        pinned = setting()
+        links = gadget_links()
+        configured, hostname = host(links)
+        if BOARD.one_port:
+            usb_link = 'usb-c' if links['power'] else None
+            configured, hostname, seen_host, line_state = one_port_source(
+                configured, hostname, seen_host, charger_detected())
+        else:
+            usb_link = 'usb-c-3' if links['data'] else 'usb-c-2' if links['power'] else None
+        waited = configured or time.monotonic() - start >= HOST_WAIT_S
+        if BOARD is A7Z and gadget_on_power_port():
+            line_state = lines()
+        profile, reason, source = decide(pinned, configured, hostname, waited, prior_lost_power, line_state,
+                                         host_charging(), data_host(), host_full_speed())
+        full_speed = profile == 'full' if source == 'phone' and configured and pinned == 'auto' else None
+        if full_speed and low_voltage is None:
+            save(FULL_SPEED_BOOT, me)   # on the card before the speed goes up
+            os.sync()
+            low_voltage = LowVoltage()
+        if (profile, reason, source, usb_link) != current:
+            if current is None or profile != current[0]:
+                cap_khz = apply(profile)
+            publish(profile, reason, source, cap_khz, usb_link, full_speed)
+            if current is None or (profile, reason, source) != current[:3]:
+                print(f'wc-power-profile: {profile}: {reason}', flush=True)
+            current = (profile, reason, source, usb_link)
+            inferred = (profile == 'full' and pinned == 'auto' and source == 'charger'
+                        and line_state != 'dedicated')
+            uncapped_since = follow_marker(inferred, was_inferred, uncapped_since, me, ended == 'crashed')
+            was_inferred = inferred
+        if uncapped_since is not None and time.monotonic() - uncapped_since >= STABLE_S:
+            MARKER.unlink(missing_ok=True)
+            uncapped_since = None
+        if low_voltage is None:
+            time.sleep(POLL_S)
+        elif not full_speed:
+            FULL_SPEED_BOOT.unlink(missing_ok=True)
+            low_voltage.close()
+            low_voltage = None
+        elif low_voltage.wait(POLL_S):
+            stop_full_speed('low-voltage')
+
+
+def status():
+    try:
+        text = STATE.read_text().strip()
+    except OSError:
+        text = '{"profile": null}'
+    try:
+        state = json.loads(text)
+        # Only the phone on the cable has the switch; one on the network would be refused.
+        if state.get('phone_full_speed') is not None:
+            if over_usb():
+                try:
+                    state['phone_full_speed_off'] = FULL_SPEED_OFF_SHOWN.read_text().strip() or None
+                except OSError:
+                    state['phone_full_speed_off'] = None
+            else:
+                state['phone_full_speed'] = None
+            text = json.dumps(state)
+    except (ValueError, AttributeError):
+        pass
+    print(text)
+    return 0
+
+
+if __name__ == '__main__':
+    command = sys.argv[1] if len(sys.argv) > 1 else 'status'
+    if command == 'host-power':
+        sys.exit(host_power(sys.argv[2] if len(sys.argv) > 2 else ''))
+    sys.exit({'early': early, 'run': run, 'status': status}.get(command, status)())

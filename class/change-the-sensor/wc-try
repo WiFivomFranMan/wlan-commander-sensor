@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Put one changed file of the sensor's own software on a running sensor, and take it back. Runs ON the sensor.
+
+    sudo python3 wc-try list                   the files that can be tried
+    sudo python3 wc-try use wc_portal.py       put it in place, restart the web page, check it
+    sudo python3 wc-try status                 what is changed now
+    sudo python3 wc-try undo                   put every original back
+
+If the web page does not come back with your file, the original returns by itself and you see the error.
+Only parts of the web page and its API are on the list. Starting up, updates, storage, passwords and SSH are not,
+so the sensor stays reachable over SSH whatever you try. A sensor update also brings the originals back.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import ssl
+import subprocess
+import sys
+import time
+import urllib.request
+
+HERE = Path(__file__).resolve().parent
+KEPT = Path('/var/lib/wc-try')                       # the originals, and what was put in their place
+CHECK = 'https://127.0.0.1/api/v2/commander/setup/state'
+SERVICE = 'wc-portal.service'
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def write(path, data, mode=0o644):
+    """All of it or nothing, also when the power goes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new = path.with_name('.' + path.name + '.wc-try')
+    with new.open('wb') as stream:
+        os.fchmod(stream.fileno(), mode)
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(new, path)
+    folder = os.open(path.parent, os.O_RDONLY)
+    os.fsync(folder)
+    os.close(folder)
+
+
+def version():
+    for line in Path('/etc/wlan-commander-release').read_text().splitlines():
+        if line.startswith('WC_VERSION='):
+            return line.partition('=')[2].strip()
+    raise SystemExit('This is not a WLAN Commander sensor.')
+
+
+def changed():
+    file = KEPT / 'changed.json'
+    return json.loads(file.read_text()) if file.exists() else {}
+
+
+def remember(record):
+    write(KEPT / 'changed.json', (json.dumps(record, indent=1) + '\n').encode())
+
+
+def restart():
+    """Restart the web page and wait for its answer. Returns None, or what went wrong."""
+    subprocess.run(['systemctl', 'reset-failed', SERVICE], check=False, capture_output=True)
+    subprocess.run(['systemctl', 'restart', SERVICE], check=False, capture_output=True)
+    trust = ssl._create_unverified_context()         # this sensor asks itself; its certificate is its own
+    end = time.monotonic() + 120
+    while time.monotonic() < end:
+        time.sleep(1)
+        try:
+            with urllib.request.urlopen(CHECK, context=trust, timeout=5) as answer:
+                if answer.status == 200:
+                    return None
+        except OSError:
+            pass
+        state = subprocess.run(['systemctl', 'show', '-P', 'NRestarts', SERVICE], capture_output=True, text=True).stdout.strip()
+        if state not in ('', '0'):
+            break                                    # it stopped by itself: no need to wait longer
+    log = subprocess.run(['journalctl', '-u', SERVICE, '-n', '25', '--no-pager', '-o', 'cat'], capture_output=True, text=True).stdout
+    return log.strip() or 'no answer'
+
+
+def put_back(record, names):
+    for name in names:
+        row = record[name]
+        path = Path(row['path'])
+        if path.exists() and digest(path.read_bytes()) != row['new']:
+            print(f'{name}: not touched, something else changed it since (a sensor update does that)')
+        else:
+            write(path, (KEPT / row['old']).read_bytes(), row['mode'])
+            print(f'{name}: original is back')
+        del record[name]
+    remember(record)
+
+
+def use(files, table):
+    if version() != table['version']:
+        raise SystemExit(f'This sensor runs {version()}, these sources belong to {table["version"]}. '
+                         'Get the matching sources first: a mixed sensor breaks in odd ways.')
+    record, plan = changed(), []
+    for file in files:
+        name = file.name
+        if name not in table['files']:
+            raise SystemExit(f'{name} is not on the list. See: sudo python3 wc-try list')
+        data, row = file.read_bytes(), table['files'][name]
+        path = Path(row['path'])
+        if name.endswith('.py'):
+            try:
+                compile(data, name, 'exec')
+            except SyntaxError as error:
+                raise SystemExit(f'{name}, line {error.lineno}: {error.msg}. Nothing was changed.')
+        now = digest(path.read_bytes())
+        if name not in record and now != row['sha256']:
+            raise SystemExit(f'{name} on this sensor is not the one these sources started from. Nothing was changed.')
+        if name in record and now != record[name]['new']:
+            raise SystemExit(f'{name} was changed by something else. Run: sudo python3 wc-try undo')
+        plan.append((name, path, data))
+    before = {name: path.read_bytes() for name, path, _ in plan}
+    fresh = [name for name, _, _ in plan if name not in record]
+    for name, path, data in plan:
+        if name in fresh:
+            write(KEPT / (name + '.original'), before[name])
+            record[name] = {'path': str(path), 'old': name + '.original', 'mode': path.stat().st_mode & 0o777}
+        record[name]['new'] = digest(data)
+    remember(record)                                 # first the note, then the change: undo always knows
+    for name, path, data in plan:
+        write(path, data, record[name]['mode'])
+    print('In place. Restarting the web page ...', flush=True)
+    problem = restart()
+    if problem is None:
+        print('It works: ' + ', '.join(name for name, _, _ in plan))
+        return 0
+    print(problem)
+    print('\nThe web page did not come back. Putting back what was there before ...')
+    for name, path, _ in plan:
+        write(path, before[name], record[name]['mode'])
+        if name in fresh:
+            del record[name]
+        else:
+            record[name]['new'] = digest(before[name])
+    remember(record)
+    print('The web page works again.' if restart() is None else 'The web page is still down. Restart the sensor.')
+    return 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('action', choices=('list', 'use', 'status', 'undo'))
+    parser.add_argument('files', nargs='*', type=Path)
+    options = parser.parse_args()
+    table = json.loads((HERE / 'files.json').read_text())
+    if options.action == 'list':
+        for name, row in table['files'].items():
+            print(f'{name:28} {row["repo"]}')
+        return 0
+    if os.geteuid():
+        raise SystemExit('Run it with sudo.')
+    record = changed()
+    if options.action == 'status':
+        print('\n'.join(f'changed: {name}' for name in record) or 'Everything is original.')
+        return 0
+    if options.action == 'undo':
+        if not record:
+            print('Everything is original.')
+            return 0
+        put_back(record, list(record))
+        problem = restart()
+        print('The web page works.' if problem is None else problem)
+        return bool(problem)
+    if not options.files:
+        parser.error('which file?')
+    return use(options.files, table)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

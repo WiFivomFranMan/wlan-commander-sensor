@@ -1,0 +1,2 @@
+#!/bin/sh
+PYTHONPATH=/usr/local/lib/wc-unified exec /opt/wlanpi-core/bin/python /usr/local/lib/wc-unified/wc_userlayer.py "$@"

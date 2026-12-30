@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Put the sensor between two of your own network ports and record what passes. Refuses the port you are connected through."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+SYS_NET = Path('/sys/class/net')
+RUN_DIR = Path('/run/wlan-commander')
+STATE_FILE = RUN_DIR / 'wiretap-state.json'
+BRIDGE_NAME = 'wc-tap0'
+OFFLOAD_FLAGS = ('gro', 'lro', 'rxvlan', 'txvlan')
+ETHTOOL_FEATURE_MAP = {
+    'gro': 'generic-receive-offload',
+    'lro': 'large-receive-offload',
+    'rxvlan': 'rx-vlan-offload',
+    'txvlan': 'tx-vlan-offload',
+}
+GROUP_FWD_MASKS = ('0xfff8', '0xfff0', '0x4008', '0x0008')
+
+
+def _run(cmd, timeout=10):
+    return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _valid_name(iface: str) -> bool:
+    return bool(iface and re.fullmatch(r'[A-Za-z0-9._:-]{1,32}', iface))
+
+
+def _is_wireless(dev: Path) -> bool:
+    if (dev / 'wireless').exists() or (dev / 'phy80211').exists():
+        return True
+    try:
+        return 'DEVTYPE=wlan' in (dev / 'uevent').read_text()
+    except OSError:
+        return False
+
+
+def _parse_addr_token(token: str) -> tuple[str | None, str | None]:
+    val = token.strip()
+    if not val:
+        return None, None
+    if val.startswith('['):
+        val = val.rsplit(':', 1)[0]
+        val = val.replace('[', '').replace(']', '')
+    elif val.count(':') == 1 and '.' in val:
+        val = val.rsplit(':', 1)[0]
+    zone = None
+    if '%' in val:
+        val, zone = val.split('%', 1)
+    if val.startswith('::ffff:'):
+        val = val[7:]
+    return (val or None), (zone or None)
+
+
+def _ssh_endpoints(run_fn=_run, ssh_ip: str | None = None) -> tuple[set[str], set[str]]:
+    ips: set[str] = set()
+    ifaces: set[str] = set()
+    if ssh_ip is not None:
+        ip, zone = _parse_addr_token(ssh_ip)
+        if ip:
+            ips.add(ip)
+        if zone:
+            ifaces.add(zone)
+        return ips, ifaces
+    conn = os.environ.get('SSH_CONNECTION', '').strip()
+    parts = conn.split()
+    if len(parts) >= 3:
+        ip, zone = _parse_addr_token(parts[2])
+        if ip:
+            ips.add(ip)
+        if zone:
+            ifaces.add(zone)
+    if not ips and not ifaces:
+        res = run_fn(['ss', '-Htn', 'state', 'established', '(', 'sport', '=', ':22', ')'], timeout=3)
+        if res.returncode == 0 and res.stdout.strip():
+            for line in res.stdout.splitlines():
+                cols = line.split()
+                if len(cols) >= 4:
+                    ip, zone = _parse_addr_token(cols[-2])
+                    if ip:
+                        ips.add(ip)
+                    if zone:
+                        ifaces.add(zone)
+    return ips, ifaces
+
+
+def _iface_ips(iface: str, run_fn=_run) -> list[str]:
+    res = run_fn(['ip', '-j', 'addr', 'show', 'dev', iface])
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    ips = []
+    try:
+        for entry in json.loads(res.stdout):
+            for addr in entry.get('addr_info', []):
+                if addr.get('local'):
+                    local = addr['local']
+                    if local.startswith('::ffff:'):
+                        local = local[7:]
+                    ips.append(local)
+    except ValueError:
+        pass
+    return ips
+
+
+def _default_route_ifaces(run_fn=_run) -> set[str]:
+    owners = set()
+    for flag in ('-4', '-6'):
+        res = run_fn(['ip', '-j', flag, 'route', 'show', 'default'])
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                for route in json.loads(res.stdout):
+                    if route.get('dev'):
+                        owners.add(route['dev'])
+            except ValueError:
+                pass
+    return owners
+
+
+def _read_promisc(dev: Path) -> bool:
+    try:
+        flags = int((dev / 'flags').read_text().strip(), 0)
+        return bool(flags & 0x100)  # IFF_PROMISC
+    except (OSError, ValueError):
+        return False
+
+
+def _read_ipv6_disabled(iface: str) -> int | None:
+    p = Path(f'/proc/sys/net/ipv6/conf/{iface}/disable_ipv6')
+    try:
+        return int(p.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_ipv6_disabled(iface: str, val: int, run_fn=_run) -> None:
+    p = Path(f'/proc/sys/net/ipv6/conf/{iface}/disable_ipv6')
+    try:
+        p.write_text(f'{val}\n')
+        return
+    except OSError:
+        pass
+    run_fn(['sysctl', '-w', f'net.ipv6.conf.{iface}.disable_ipv6={val}'])
+
+
+def _read_offloads(iface: str, run_fn=_run) -> dict[str, str]:
+    res = run_fn(['ethtool', '-k', iface])
+    recorded = {}
+    if res.returncode != 0:
+        return recorded
+    features = {}
+    for line in res.stdout.splitlines():
+        if ':' not in line:
+            continue
+        k, v = line.split(':', 1)
+        features[k.strip()] = v.strip().split()[0]
+    for flag, full in ETHTOOL_FEATURE_MAP.items():
+        if full in features and features[full] in ('on', 'off'):
+            recorded[flag] = features[full]
+    return recorded
+
+
+def _atomic_write(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n')
+    os.replace(tmp, path)
+
+
+def wiretap_status(sys_net: Path = SYS_NET, state_file: Path = STATE_FILE) -> dict:
+    bridge_exists = (sys_net / BRIDGE_NAME).exists()
+    state = None
+    if state_file.is_file():
+        try:
+            state = json.loads(state_file.read_text())
+        except ValueError:
+            state = None
+    members = []
+    brif = sys_net / BRIDGE_NAME / 'brif'
+    if brif.is_dir():
+        members = sorted(p.name for p in brif.iterdir())
+    fwd_mask = None
+    stp_state = None
+    if bridge_exists:
+        try:
+            fwd_mask = (sys_net / BRIDGE_NAME / 'bridge/group_fwd_mask').read_text().strip()
+        except OSError:
+            pass
+        try:
+            stp_state = (sys_net / BRIDGE_NAME / 'bridge/stp_state').read_text().strip()
+        except OSError:
+            pass
+    return {
+        'ok': True,
+        'active': bridge_exists and state is not None,
+        'bridge': BRIDGE_NAME if bridge_exists else None,
+        'members': members,
+        'group_fwd_mask': fwd_mask,
+        'stp_state': stp_state,
+        'state': state,
+    }
+
+
+def wiretap_up(iface_a: str, iface_b: str, sys_net: Path = SYS_NET, state_file: Path = STATE_FILE,
+               run_fn=_run, ssh_ip: str | None = None) -> dict:
+    if not _valid_name(iface_a) or not _valid_name(iface_b):
+        return {'ok': False, 'error': 'Invalid interface name'}
+    if iface_a == iface_b:
+        return {'ok': False, 'error': 'iface-a and iface-b must be distinct interfaces'}
+    if iface_a in ('lo', BRIDGE_NAME) or iface_b in ('lo', BRIDGE_NAME):
+        return {'ok': False, 'error': 'Refusing loopback or bridge interface as wiretap endpoint'}
+
+    dev_a, dev_b = sys_net / iface_a, sys_net / iface_b
+    for iface, dev in ((iface_a, dev_a), (iface_b, dev_b)):
+        if not dev.exists():
+            return {'ok': False, 'error': f'Interface does not exist: {iface}'}
+        if _is_wireless(dev):
+            return {'ok': False, 'error': f'Refusing wireless interface {iface} in L2 wiretap bridge'}
+
+    ssh_ips, ssh_ifaces = _ssh_endpoints(run_fn=run_fn, ssh_ip=ssh_ip)
+    default_owners = _default_route_ifaces(run_fn=run_fn)
+    for iface in (iface_a, iface_b):
+        if iface in default_owners:
+            return {'ok': False, 'error': f'Refusing {iface}: owns the active default route (management-link safety guard)'}
+        if iface in ssh_ifaces or (ssh_ips and (ssh_ips & set(_iface_ips(iface, run_fn=run_fn)))):
+            return {'ok': False, 'error': f'Refusing {iface}: owns active SSH link ({", ".join(sorted(ssh_ips | ssh_ifaces))}) (management-link safety guard)'}
+
+    if (sys_net / BRIDGE_NAME).exists() or state_file.is_file():
+        return {'ok': False, 'error': f'Wiretap bridge {BRIDGE_NAME} is already active; run down first'}
+
+    saved = {'schema': 1, 'bridge': BRIDGE_NAME, 'iface_a': iface_a, 'iface_b': iface_b,
+             'created_at': time.time(), 'interfaces': {}}
+    for iface, dev in ((iface_a, dev_a), (iface_b, dev_b)):
+        saved['interfaces'][iface] = {
+            'promisc': _read_promisc(dev),
+            'ipv6_disabled': _read_ipv6_disabled(iface),
+            'offloads': _read_offloads(iface, run_fn=run_fn),
+        }
+    _atomic_write(state_file, saved)
+
+    res = run_fn(['ip', 'link', 'add', 'name', BRIDGE_NAME, 'type', 'bridge'])
+    if res.returncode != 0:
+        state_file.unlink(missing_ok=True)
+        return {'ok': False, 'error': f'Failed to create {BRIDGE_NAME}: {(res.stderr or res.stdout).strip()}'}
+
+    run_fn(['ip', 'link', 'set', 'dev', BRIDGE_NAME, 'type', 'bridge', 'stp_state', '0'])
+    applied_mask = None
+    for mask in GROUP_FWD_MASKS:
+        mres = run_fn(['ip', 'link', 'set', 'dev', BRIDGE_NAME, 'type', 'bridge', 'group_fwd_mask', mask])
+        if mres.returncode == 0:
+            applied_mask = mask
+            break
+    if applied_mask is None:
+        fwd_path = sys_net / BRIDGE_NAME / 'bridge/group_fwd_mask'
+        for mask in GROUP_FWD_MASKS:
+            try:
+                fwd_path.write_text(mask + '\n')
+                applied_mask = mask
+                break
+            except OSError:
+                continue
+
+    for dev_name in (BRIDGE_NAME, iface_a, iface_b):
+        run_fn(['ip', 'addr', 'flush', 'dev', dev_name])
+        _write_ipv6_disabled(dev_name, 1, run_fn=run_fn)
+
+    offloads_disabled = {}
+    for iface in (iface_a, iface_b):
+        disabled = []
+        for flag in OFFLOAD_FLAGS:
+            ores = run_fn(['ethtool', '-K', iface, flag, 'off'])
+            if ores.returncode == 0:
+                disabled.append(flag)
+        offloads_disabled[iface] = disabled
+        mres = run_fn(['ip', 'link', 'set', 'dev', iface, 'master', BRIDGE_NAME])
+        if mres.returncode != 0:
+            wiretap_down(sys_net=sys_net, state_file=state_file, run_fn=run_fn)
+            return {'ok': False, 'error': f'Failed to attach {iface} to {BRIDGE_NAME}: {(mres.stderr or mres.stdout).strip()}'}
+
+    for dev_name in (BRIDGE_NAME, iface_a, iface_b):
+        run_fn(['ip', 'link', 'set', 'dev', dev_name, 'promisc', 'on', 'up'])
+
+    saved['group_fwd_mask'] = applied_mask
+    saved['offloads_disabled'] = offloads_disabled
+    _atomic_write(state_file, saved)
+
+    return {
+        'ok': True,
+        'active': True,
+        'bridge': BRIDGE_NAME,
+        'iface_a': iface_a,
+        'iface_b': iface_b,
+        'stp_state': 0,
+        'group_fwd_mask': applied_mask,
+        'offloads_disabled': offloads_disabled,
+    }
+
+
+def wiretap_down(sys_net: Path = SYS_NET, state_file: Path = STATE_FILE, run_fn=_run) -> dict:
+    state = None
+    if state_file.is_file():
+        try:
+            state = json.loads(state_file.read_text())
+        except ValueError:
+            state = None
+
+    restored = []
+    if state and isinstance(state.get('interfaces'), dict):
+        for iface, orig in state['interfaces'].items():
+            run_fn(['ip', 'link', 'set', 'dev', iface, 'nomaster'])
+            if not orig.get('promisc', False):
+                run_fn(['ip', 'link', 'set', 'dev', iface, 'promisc', 'off'])
+            if orig.get('ipv6_disabled') is not None:
+                _write_ipv6_disabled(iface, int(orig['ipv6_disabled']), run_fn=run_fn)
+            for flag, val in (orig.get('offloads') or {}).items():
+                run_fn(['ethtool', '-K', iface, flag, val])
+            restored.append(iface)
+
+    if (sys_net / BRIDGE_NAME).exists():
+        run_fn(['ip', 'link', 'set', 'dev', BRIDGE_NAME, 'down'])
+        run_fn(['ip', 'link', 'del', BRIDGE_NAME])
+    state_file.unlink(missing_ok=True)
+    return {'ok': True, 'active': False, 'bridge': BRIDGE_NAME, 'restored_interfaces': restored}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('status', help='Show wiretap bridge status')
+    p_up = sub.add_parser('up', help='Create transparent wc-tap0 L2 bridge between two wired ports')
+    p_up.add_argument('--iface-a', required=True)
+    p_up.add_argument('--iface-b', required=True)
+    sub.add_parser('down', help='Tear down wc-tap0 and restore interface settings')
+
+    args = parser.parse_args(argv)
+    if args.cmd == 'status':
+        out = wiretap_status()
+    elif args.cmd == 'up':
+        out = wiretap_up(args.iface_a, args.iface_b)
+    elif args.cmd == 'down':
+        out = wiretap_down()
+    else:
+        out = {'ok': False, 'error': 'Unknown command'}
+    print(json.dumps(out, sort_keys=True))
+    return 0 if out.get('ok', False) else 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,13 @@
+[Unit]
+Description=Fit the CPU speed to the USB power source
+# Cubie A7Z/A7S, NanoPi Zero2 and Raspberry Pi 4B only (the script checks the device tree and exits elsewhere).
+After=wc-power-early.service wc-board-setup.service usb-gadget.service systemd-networkd.service
+RequiresMountsFor=/data
+
+[Service]
+ExecStart=/usr/local/sbin/wc-power-profile run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

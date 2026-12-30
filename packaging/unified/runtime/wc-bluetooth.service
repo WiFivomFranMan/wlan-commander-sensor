@@ -1,0 +1,31 @@
+[Unit]
+Description=WLAN Commander Bluetooth input pairing
+Wants=bluetooth.service
+After=bluetooth.service bt-agent.service
+RequiresMountsFor=/data/settings/bluetooth
+ConditionPathExists=!/data/settings/bluetooth-disabled
+ConditionPathExistsGlob=/sys/class/bluetooth/hci*
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/python3 /usr/local/lib/wc-unified/wc_bluetooth_agent.py --cleanup-bonding
+ExecStartPre=/usr/sbin/modprobe uhid
+ExecStartPre=/usr/sbin/modprobe hidp
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_bluetooth_agent.py
+ExecStopPost=/usr/bin/python3 /usr/local/lib/wc-unified/wc_bluetooth_agent.py --cleanup-bonding
+RuntimeDirectory=wc-bluetooth
+RuntimeDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=8
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=128M
+TasksMax=24
+
+[Install]
+WantedBy=multi-user.target

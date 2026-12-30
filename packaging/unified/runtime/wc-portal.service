@@ -1,0 +1,18 @@
+[Unit]
+Description=WLAN Commander local web API
+Requires=wc-identity-setup.service wc-tools.service wc-modes.service
+After=wc-identity-setup.service wc-tools.service wc-modes.service
+Before=nginx.service
+RequiresMountsFor=/data
+
+[Service]
+Type=simple
+WorkingDirectory=/usr/share/wc-portal
+Environment=PYTHONPATH=/usr/local/lib/wc-unified
+ExecStart=/opt/wlanpi-core/bin/uvicorn wc_portal:app --host 127.0.0.1 --port 8444 --workers 1
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

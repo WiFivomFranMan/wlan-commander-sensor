@@ -1,0 +1,91 @@
+#!/bin/bash
+# Offer the USB host role to a computer on a dual-role-data Type-C port.
+#
+# Started by udev (91-wc-typec-device-role.rules) for each new Type-C partner, with the partner's
+# name (port0-partner). It is for the Cubie A7Z's USB-C 3 port, which the device tree makes a
+# power source that can be either data role: it can never sink, because its VBUS load switch
+# discharges its output through 50 ohm whenever it is off, so a computer cannot become the host
+# there the usual way (by being the source). Instead the board stays the source and asks for a
+# USB PD Data Role Swap, which is how a powered dock hands a laptop the host role. The dwc3 then
+# switches to the device role, its UDC appears, and usb-gadget moves the NCM gadget onto it.
+#
+# It acts only when all of these hold, so a dongle on the same port is never disturbed:
+#   - the port is dual-role-data and is the host now ("[host] device" in data_role);
+#   - the partner has a USB PD contract (a dongle never has one, and tcpm can only swap a
+#     PD partner; it refuses a non-PD swap unless a preferred role is configured, and none is);
+#   - the partner's Discover Identity, if it answered, says it can be a USB host (ID header
+#     bit 31). A partner that is only a device rejects the swap anyway.
+# Either side may also start the swap: tcpm accepts one from the partner on a DRD port.
+set -u
+
+partner=${1:?usage: wc-typec-device-role <portN-partner>}
+port=${partner%-partner}
+P=/sys/class/typec/$port
+Q=/sys/class/typec/$partner
+
+log() { echo "wc-typec-device-role: $port: $*"; }
+
+roles=$(cat "$P/data_role" 2>/dev/null) || exit 0
+case "$roles" in
+    *"[host]"*device*) ;;
+    *) exit 0 ;;   # host-only, or already the device
+esac
+
+# PD negotiation finishes well inside a second; Discover Identity follows it.
+pd=no
+for _ in $(seq 40); do
+    [ -d "$Q" ] || exit 0
+    if [ "$(cat "$Q/supports_usb_power_delivery" 2>/dev/null)" = yes ] &&
+       [ "$(cat "$P/power_operation_mode" 2>/dev/null)" = usb_power_delivery ]; then
+        pd=yes
+        break
+    fi
+    sleep 0.25
+done
+if [ "$pd" != yes ]; then
+    log "partner has no USB PD contract; staying the host"
+    exit 0
+fi
+
+id=0
+for _ in $(seq 12); do
+    id=$(( $(cat "$Q/identity/id_header" 2>/dev/null || echo 0) ))
+    [ "$id" -ne 0 ] && break
+    sleep 0.25
+done
+if [ "$id" -ne 0 ] && [ $(( id & 0x80000000 )) -eq 0 ]; then
+    log "partner identity $(printf '0x%08x' "$id") is not USB-host capable; staying the host"
+    exit 0
+fi
+
+# Let the partner's discovery (Discover SVIDs and Modes, which follow Discover Identity) finish
+# first: a swap sent in the middle of it collides with a VDM, and an iPhone answers that with a
+# Soft Reset.
+sleep 1
+
+# Read the role back after every attempt rather than trusting the write. After a Soft Reset tcpm
+# completes the pending swap as a success once the contract is back (SRC_READY), so the write
+# returns 0 while the port is still the host. -EAGAIN (another PD exchange in flight) and a swap
+# lost that way are retried; a Reject from the partner (-ECONNREFUSED) or a port that cannot
+# swap (-EINVAL) is final.
+for attempt in $(seq 8); do
+    [ -d "$Q" ] || exit 0
+    case "$(cat "$P/data_role" 2>/dev/null)" in
+        *"[device]"*)
+            log "partner $(printf '0x%08x' "$id") took the host role (Data Role Swap, $((attempt - 1)) request(s))"
+            exit 0 ;;
+    esac
+    if ! err=$( { echo device > "$P/data_role"; } 2>&1 ); then
+        case "$err" in
+            *refused*|*"Invalid argument"*|*"not supported"*)
+                log "Data Role Swap refused ($err); staying the host"
+                exit 0 ;;
+        esac
+    fi
+    sleep 1
+done
+case "$(cat "$P/data_role" 2>/dev/null)" in
+    *"[device]"*) log "partner $(printf '0x%08x' "$id") took the host role (Data Role Swap)"; exit 0 ;;
+esac
+log "Data Role Swap not accepted after $attempt attempts; staying the host"
+exit 0

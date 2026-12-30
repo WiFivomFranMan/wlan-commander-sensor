@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+node_modules/
+.DS_Store
+*.log
+# What must never be shared: captures, keys, passwords, this sensor's own data
+*.pcap
+*.pcapng
+!class/01-saved-capture/clinic.pcap
+*.pem
+!packaging/unified/runtime/rf-public-key.pem
+*.key
+id_*
+WC-CONF.TXT
+WC-SETUP.TXT
+.env

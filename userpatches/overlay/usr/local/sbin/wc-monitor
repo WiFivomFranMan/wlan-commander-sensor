@@ -1,0 +1,113 @@
+#!/bin/bash
+# Bring up a monitor interface in the order mainline requires.
+#
+#   wc-monitor create                             make the monitor, no scan (what boot uses)
+#   wc-monitor up [<freq> [<width> [<center>]]]   create down, regulatory-scan, tune, then raise
+#   wc-monitor down                               remove it
+#   wc-monitor status
+#
+# The monitor must exist for per-phy regulatory updates, but must remain DOWN
+# while the managed interface scans. Mainline BE200/iwlmld firmware can assert
+# when scanning with an active monitor. Raise it only after scanning and tuning.
+# Boot uses create; the unified installer leaves that monitor down too.
+set -euo pipefail
+export PATH=/usr/sbin:/sbin:/usr/bin:/bin:${PATH:-}
+
+MON=${WC_MON:-mon0}
+
+# The management radio (Cubie A7Z: wc-board-setup names its driver here) carries the
+# sensor's own link and is never a capture radio; it may also be listed first.
+MANAGEMENT=$(cat /run/wc-board/management-driver 2>/dev/null || true)
+capture_iface() { [ -z "$MANAGEMENT" ] || [ "$(basename "$(readlink -f "/sys/class/net/$1/device/driver" || true)")" != "$MANAGEMENT" ]; }
+managed_iface() {
+    local i
+    for i in $(iw dev | awk '/Interface/{i=$2} /type managed/{print i}'); do
+        if capture_iface "$i"; then echo "$i"; return 0; fi
+    done
+    return 0
+}
+phy_of() { iw dev | awk -v want="$1" '/^phy#/{p=$0} $1=="Interface" && $2==want {gsub("#","",p); print p; exit}'; }
+# phyN that have an interface but no monitor yet.
+phys_without_monitor() {
+    iw dev | awk '/^phy#/{if(p!="" && !m) print p; p=$0; sub("#","",p); m=0} /type monitor/{m=1} END{if(p!="" && !m) print p}'
+}
+next_monitor_name() {
+    local k=1; while iw dev "mon$k" info > /dev/null 2>&1; do k=$((k+1)); done; echo "mon$k"
+}
+create_other_monitors() {
+    local phy name
+    for phy in $(phys_without_monitor); do
+        # Not grep -q: it exits at the first match, iw then dies of SIGPIPE, and pipefail fails the test.
+        iw phy "$phy" info 2>/dev/null | grep '^[[:space:]]*\* monitor$' > /dev/null || continue
+        name=$(next_monitor_name)
+        iw phy "$phy" interface add "$name" type monitor flags otherbss || continue
+        ip link set "$name" down 2>/dev/null || true
+    done
+}
+
+case "${1:-status}" in
+create)
+    # Make the monitor interface and nothing else. No scan.
+    #
+    # This is what the boot service uses. A scan here would restart the BE200's firmware and
+    # cost the 6 GHz band. See wc-monitor-boot.service.
+    # Boot and udev hotplug can both run this; one at a time, each run idempotent.
+    LOCK=${WC_MONITOR_LOCK:-/run/wc-monitor.lock}
+    if [ -w "$(dirname "$LOCK")" ]; then exec 9>"$LOCK"; command -v flock > /dev/null && flock 9; fi
+    W=$(managed_iface); [ -n "$W" ] || { echo "no managed interface found" >&2; exit 1; }
+    P=$(phy_of "$W")
+    if ! iw dev "$MON" info > /dev/null 2>&1; then
+        iw phy "$P" interface add "$MON" type monitor flags otherbss
+    fi
+    # Every other radio that can monitor gets its own interface too, created down. The apps
+    # offer a capture only on radios that already have one.
+    create_other_monitors
+    ip link set "$MON" up
+    iw dev "$MON" info | sed -n '1,6p'
+    ;;
+up)
+    FREQ=${2:-}; WIDTH=${3:-}; CENTER=${4:-}
+    W=$(managed_iface); [ -n "$W" ] || { echo "no managed interface found" >&2; exit 1; }
+    P=$(phy_of "$W")
+
+    # Keep the monitor present but down throughout regulatory scanning.
+    if ! iw dev "$MON" info > /dev/null 2>&1; then
+        iw phy "$P" interface add "$MON" type monitor flags otherbss
+    fi
+    ip link set "$MON" down
+
+    # 2. Regulatory scan on a managed vif on the SAME phy. Intel is self-managed per-phy, so a
+    #    scan on another phy unlocks nothing here.
+    ip link set "$W" up
+    sleep 2
+    iw dev "$W" scan > /dev/null 2>&1 || true
+
+    # 3. A general scan only reaches UNII-5. The upper sub-bands need their own frequencies
+    #    named explicitly -- these four anchors are the same ones core scans.
+    iw dev "$W" scan freq 5975 6115 6535 6895 > /dev/null 2>&1 || true
+    sleep 2
+
+    # 4. Managed back down, or it holds the phy and set-freq on the monitor fails busy.
+    ip link set "$W" down
+    sleep 1
+
+    if [ -n "$FREQ" ]; then
+        # shellcheck disable=SC2086
+        iw dev "$MON" set freq $FREQ ${WIDTH:-} ${CENTER:-}
+    fi
+    ip link set "$MON" up
+    iw dev "$MON" info | sed -n '1,6p'
+    ;;
+down)
+    ip link set "$MON" down 2>/dev/null || true
+    iw dev "$MON" del 2>/dev/null || true
+    echo "$MON removed"
+    ;;
+status)
+    iw dev | grep -E "^phy#|Interface|type"
+    echo "regdom: $(iw reg get | sed -n '1,3p' | grep -m1 -oE 'country [A-Z0-9]+')"
+    ;;
+*)
+    echo "usage: wc-monitor {up [freq [width [center]]] | down | status}" >&2; exit 1
+    ;;
+esac

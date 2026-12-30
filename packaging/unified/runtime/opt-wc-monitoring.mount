@@ -1,0 +1,14 @@
+[Unit]
+Description=Optional monitoring add-on, read-only from DATA
+# Started only with wc-grafana/wc-prometheus; never at boot by itself.
+DefaultDependencies=no
+Conflicts=umount.target
+Before=umount.target
+RequiresMountsFor=/data
+ConditionPathExists=/data/monitoring/addon/monitoring.squashfs
+
+[Mount]
+What=/data/monitoring/addon/monitoring.squashfs
+Where=/opt/wc-monitoring
+Type=squashfs
+Options=ro,nodev,nosuid,loop

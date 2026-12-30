@@ -1,0 +1,18 @@
+#!/bin/sh
+# init-top: hold the Cubie A7Z's and NanoPi Zero2's CPUs at their lowest speed until wc-power-profile knows what
+# its USB power source can supply. On a phone's OTG supply, systemd's own start-up (about 5 s
+# in, before any unit runs) under the kernel's default ondemand governor drew enough to make
+# the phone switch its output off, so this cannot wait for a systemd unit. The NanoPi's lowest
+# speed is 1.2 GHz; there it is only margin. The Pi 4 is limited later, not here (PI4 in
+# wc-power-profile). Every other board: no effect.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+case " $(tr '\000' ' ' </proc/device-tree/compatible 2>/dev/null) " in
+    *' radxa,cubie-a7z '*|*' radxa,cubie-a7s '*|*' friendlyarm,nanopi-zero2 '*) ;;
+    *) exit 0 ;;
+esac
+for governor in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do
+    [ -w "$governor" ] && echo powersave >"$governor"
+done
+exit 0

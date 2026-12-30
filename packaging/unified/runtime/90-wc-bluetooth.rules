@@ -1,0 +1,7 @@
+# Start Bluetooth controller identity and input pairing when an hci* adapter appears.
+# Boards without Bluetooth hardware stay quiet without crash-looping.
+ACTION=="add", SUBSYSTEM=="bluetooth", KERNEL=="hci[0-9]*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="wc-bluetooth-identity.service wc-bluetooth.service"
+# bt-agent and bt-network may be waiting minutes after their failures without a radio (install-runtime.py),
+# or be stopped because no radio was there at boot: try-restart would leave those. A disabled one stays off.
+ACTION=="add", SUBSYSTEM=="bluetooth", KERNEL=="hci[0-9]*", RUN+="/bin/sh -c '! systemctl -q is-enabled bt-agent.service || systemctl --no-block restart bt-agent.service'"
+ACTION=="add", SUBSYSTEM=="bluetooth", KERNEL=="hci[0-9]*", RUN+="/bin/sh -c '! systemctl -q is-enabled bt-network.service || systemctl --no-block restart bt-network.service'"

@@ -1,0 +1,88 @@
+map $http_upgrade $wc_connection_upgrade {
+    default upgrade;
+    '' close;
+}
+
+# The kiosk polls the setup state every few seconds; log only its failures.
+map "$request_method:$uri:$status" $wc_access_loggable {
+    "~^GET:/api/v2/commander/setup/state:[23]" 0;
+    default 1;
+}
+
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    location ~ "^/\.well-known/acme-challenge/([A-Za-z0-9_-]{1,256})$" {
+        alias /run/wc-acme/$1;
+        default_type text/plain;
+        limit_except GET { deny all; }
+    }
+    location / { return 308 https://$host$request_uri; }
+}
+
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    server_name _;
+    access_log /var/log/nginx/access.log combined if=$wc_access_loggable;
+    ssl_certificate /data/identity/tls/live/cert.pem;
+    ssl_certificate_key /data/identity/tls/live/key.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    add_header X-Frame-Options DENY always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'" always;
+
+    # nginx answers a minute or so before the API does. The status stays 502 or 504
+    # for the apps; a browser gets a page that opens the console when it is ready.
+    error_page 502 504 /wc-starting/index.html;
+    location /wc-starting/ { alias /usr/share/wc-portal/starting/; }
+
+    location /internal/ { deny all; }
+
+    location /tools/ {
+        proxy_pass http://127.0.0.1:8444;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-WC-Ingress $server_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $wc_connection_upgrade;
+        proxy_read_timeout 65s;
+        client_max_body_size 4m;
+        proxy_buffering off;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
+        add_header X-Frame-Options DENY always;
+        # Scoped to installed expert UIs, which require inline scripts/styles.
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'" always;
+    }
+
+    # The monitoring add-on upload (about 244 MB). Stream it to the API: never
+    # buffer the body under /var/lib/nginx, which is on the small root.
+    location = /api/v2/commander/monitoring/addon/upload {
+        proxy_pass http://127.0.0.1:8444;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-WC-Ingress $server_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_request_buffering off;
+        proxy_read_timeout 300s;
+        client_body_timeout 300s;
+        client_max_body_size 300m;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:8444;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-WC-Ingress $server_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 60s;
+        client_max_body_size 50m;
+    }
+}

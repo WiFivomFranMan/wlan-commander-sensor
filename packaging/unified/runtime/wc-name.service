@@ -1,0 +1,7 @@
+[Unit]
+Description=Give the sensor its own network name back when nobody else has it
+After=avahi-daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_name.py

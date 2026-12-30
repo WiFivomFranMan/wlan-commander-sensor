@@ -1,0 +1,177 @@
+#!/bin/bash
+# USB Ethernet (CDC-NCM) gadget for the sensor: usb-gadget [start|stop|restart]
+
+set -euo pipefail
+shopt -s nullglob
+export LC_ALL=C   # name order and character classes must not depend on the locale
+
+CONFIGFS=/sys/kernel/config
+GADGET=$CONFIGFS/usb_gadget/wlan-commander
+LEASES=/var/lib/systemd/network/dhcp-server-lease/usb0
+
+DESCRIPTORS=(
+    idVendor=0x2207
+    idProduct=0x0019
+    bcdUSB=0x0200
+    bcdDevice=0x0310
+    # Interface-association triple: NCM is two interfaces acting as one function.
+    bDeviceClass=0xef
+    bDeviceSubClass=0x02
+    bDeviceProtocol=0x01
+    "strings/0x409/manufacturer=WLAN Commander"
+    "strings/0x409/product=Unified Sensor"
+    "configs/c.1/strings/0x409/configuration=USB Ethernet"
+)
+
+say() { echo "usb-gadget: $*" >&2; }
+
+mount_configfs() {
+    modprobe -a configfs libcomposite
+    # Loading the module can make systemd mount configfs at the same moment, so a
+    # failed mount is only an error if the mount point is still empty afterwards.
+    mountpoint -q "$CONFIGFS" ||
+        mount -t configfs configfs "$CONFIGFS" ||
+        mountpoint -q "$CONFIGFS"
+}
+
+# Sets CONTROLLER, empty if the board has none right now.
+choose_controller() {
+    local candidate speed rank best=-1
+    CONTROLLER=
+    for candidate in /sys/class/udc/*; do
+        speed=$(cat "$candidate/maximum_speed" 2>/dev/null) || speed=
+        case $speed in
+            super-speed-plus) rank=4 ;;
+            super-speed)      rank=3 ;;
+            high-speed)       rank=2 ;;
+            full-speed)       rank=1 ;;
+            *)                rank=0 ;;
+        esac
+        # Strictly greater: the glob is sorted, so a tie stays with the first name.
+        if (( rank > best )); then
+            best=$rank
+            CONTROLLER=${candidate##*/}
+        fi
+    done
+}
+
+# Sets SERIAL. Every source may be missing, depending on the board and its firmware.
+read_serial() {
+    SERIAL=$(tr -d '\000\r\n' 2>/dev/null < /proc/device-tree/serial-number) || SERIAL=
+    [[ -n $SERIAL ]] ||
+        SERIAL=$(sed -n '/^Serial[[:space:]]*:/{s/^[^:]*:[[:space:]]*//p;q;}' /proc/cpuinfo 2>/dev/null |
+            tr -d '\000\r\n') || SERIAL=
+    [[ -n $SERIAL ]] ||
+        SERIAL=$(tr -d '\000\r\n' 2>/dev/null < /etc/machine-id) || SERIAL=
+    [[ -n $SERIAL ]] || SERIAL=0000000000000000
+}
+
+# Sets DEV_ADDR and HOST_ADDR. They derive from the serial because a random address per
+# boot would look like a new client each time and fill the DHCP pool.
+derive_addresses() {
+    local dev host first
+    dev=$(printf '%s-dev' "$SERIAL" | sha256sum)
+    host=$(printf '%s-host' "$SERIAL" | sha256sum)
+
+    # Deployed units already use this form for the sensor side; it must not change.
+    DEV_ADDR=$(colons "02${dev:0:10}")
+
+    # The attached side must look universally administered: Linux names such a NIC eth*
+    # rather than usb*, and stock Android only configures eth*.
+    printf -v first '%02x' $(( 0x${host:0:2} & 0xfc ))
+    HOST_ADDR=$(colons "$first${host:2:10}")
+}
+
+colons() {
+    local hex=$1
+    echo "${hex:0:2}:${hex:2:2}:${hex:4:2}:${hex:6:2}:${hex:8:2}:${hex:10:2}"
+}
+
+# Prints the controller the gadget is bound to, or nothing.
+bound_to() {
+    if [[ -e $GADGET/UDC ]]; then cat "$GADGET/UDC"; fi
+}
+
+unbind() {
+    local current
+    current=$(bound_to)
+    # The kernel rejects unbinding a gadget that is not bound.
+    [[ -n $current ]] || return 0
+    # A bare newline: writing zero bytes would never reach the kernel.
+    echo > "$GADGET/UDC"
+    # Let the host notice the disconnect before anything changes.
+    sleep 2
+}
+
+configure() {
+    local item
+    mkdir -p "$GADGET"
+    cd "$GADGET"
+    mkdir -p strings/0x409 configs/c.1/strings/0x409 functions/ncm.usb0
+
+    for item in "${DESCRIPTORS[@]}"; do
+        echo "${item#*=}" > "${item%%=*}"
+    done
+    echo "$SERIAL" > strings/0x409/serialnumber
+    echo 500 > configs/c.1/MaxPower
+    # Older kernels have no such attribute, and work without it.
+    { echo super-speed > max_speed; } 2>/dev/null || true
+
+    # Once linked, the function answers EBUSY to address writes, and it already has them.
+    if [[ ! -L configs/c.1/ncm.usb0 ]]; then
+        echo "$DEV_ADDR" > functions/ncm.usb0/dev_addr
+        echo "$HOST_ADDR" > functions/ncm.usb0/host_addr
+        ln -s "$GADGET/functions/ncm.usb0" configs/c.1/ncm.usb0
+    fi
+}
+
+start() {
+    local current
+    mount_configfs
+    choose_controller
+    if [[ -z $CONTROLLER ]]; then
+        say "no USB device controller present, nothing to do"
+        return 0
+    fi
+
+    # Point to point link with a tiny pool: an old lease only takes an address away.
+    rm -f "$LEASES"
+
+    current=$(bound_to)
+    # udev re-runs start on every controller change; a live session must survive that.
+    [[ $current != "$CONTROLLER" ]] || return 0
+
+    # Worked out before unbinding, so a failure here leaves the old session up.
+    read_serial
+    derive_addresses
+
+    unbind
+    configure
+    # Last, because binding is what shows the gadget to the host.
+    echo "$CONTROLLER" > "$GADGET/UDC"
+}
+
+stop() {
+    local entry
+    [[ -d $GADGET ]] || return 0
+    unbind
+
+    # configfs refuses to remove an item that is linked or still has children we made, so
+    # links go first, then each child before its parent. The groups in between (configs,
+    # functions, strings) belong to the kernel and vanish with the gadget.
+    for entry in "$GADGET"/configs/*/*; do
+        [[ -L $entry ]] || continue
+        rm "$entry" || say "left behind: $entry"
+    done
+    for entry in "$GADGET"/configs/*/strings/* "$GADGET"/configs/* \
+                 "$GADGET"/functions/* "$GADGET"/strings/* "$GADGET"; do
+        rmdir "$entry" || say "left behind: $entry"
+    done
+}
+
+case ${1-start} in
+    start)   start ;;
+    stop)    stop ;;
+    restart) stop; start ;;
+    *)       echo "usage: ${0##*/} [start|stop|restart]" >&2; exit 1 ;;
+esac

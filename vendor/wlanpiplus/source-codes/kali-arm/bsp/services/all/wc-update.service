@@ -1,0 +1,30 @@
+[Unit]
+Description=WLAN Commander update check and download (never installs)
+# It needs a network and the time, but nothing waits for it: a sensor without a network must start just as
+# fast.
+After=network-online.target time-sync.target local-fs.target
+Wants=network-online.target
+# Without this file nobody knows which version is installed.
+ConditionPathExists=/etc/wlan-commander-release
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/wc-update
+ExecStart=/usr/local/sbin/wc-update daemon
+Restart=on-failure
+RestartSec=60
+RuntimeDirectory=wlan-commander
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+Nice=10
+# A download must not slow down a capture.
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+# Not "strict": the download folder can be changed in /etc/default/wc-update, and a list of writable paths
+# would then no longer fit.
+ProtectSystem=full
+ProtectHome=no
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

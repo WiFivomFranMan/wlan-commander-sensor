@@ -1,0 +1,19 @@
+[Unit]
+Description=Prepare independent writable Debian assets on persistent storage
+RequiresMountsFor=/data
+Before=usr-lib-chromium.mount usr-share-grafana-public.mount
+# Every board, not only kiosk ones: dpkg's pre-invoke check refuses while the
+# Chromium package files are not bound from DATA, and a package run without
+# the bind would write them into the root slot. On a headless NanoPi nothing
+# else starts this mount, so apt would be refused.
+Wants=usr-lib-chromium.mount
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wc-package-storage prepare
+RemainAfterExit=yes
+UMask=0077
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

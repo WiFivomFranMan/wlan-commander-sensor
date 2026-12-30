@@ -1,0 +1,3 @@
+# A Wi-Fi adapter plugged in after boot gets a capture interface like the built-in radios.
+# wc-monitor create is idempotent and serialized; the monitors it adds are created down.
+ACTION=="add", SUBSYSTEM=="net", ENV{DEVTYPE}=="wlan", RUN+="/usr/local/sbin/wc-monitor create"

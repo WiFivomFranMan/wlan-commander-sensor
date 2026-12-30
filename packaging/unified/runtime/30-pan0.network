@@ -1,0 +1,11 @@
+[Match]
+Name=pan0
+[Address]
+Address=198.18.43.1/24
+[Network]
+DHCPServer=yes
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+[DHCPServer]
+EmitRouter=no
+PoolSize=10

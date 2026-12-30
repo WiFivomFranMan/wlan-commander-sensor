@@ -1,0 +1,103 @@
+html[data-wc-panel=true]{font-size:16px;scroll-padding-top:12px}html[data-wc-panel=true] body{overscroll-behavior:none}
+html[data-wc-panel=true] button,html[data-wc-panel=true] input,html[data-wc-panel=true] select,html[data-wc-panel=true] textarea{min-height:44px;font-size:16px}
+html[data-wc-panel=true] .shell{display:block;min-height:100%}html[data-wc-panel=true] .sidebar{display:none}
+html[data-wc-panel=true] .main{padding:8px 12px}html[data-wc-panel=true] .top{margin:8px 0 12px}
+html[data-wc-panel=true] .top .eyebrow,html[data-wc-panel=true] .top .muted,html[data-wc-panel=true] .top-actions,html[data-wc-panel=true] .hero,html[data-wc-panel=true] .footer{display:none}
+html[data-wc-panel=true] .top h1{font-size:22px;margin:0}html[data-wc-panel=true] .card{padding:12px;margin-bottom:12px}
+html[data-wc-panel=true] .card h2{font-size:18px}html[data-wc-panel=true] .card p{font-size:16px}
+html[data-wc-panel=true] .grid,html[data-wc-panel=true] .form-grid{display:block}html[data-wc-panel=true] .field{margin:8px 0 12px}
+html[data-wc-panel=true] .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}html[data-wc-panel=true] .metric{padding:10px}
+html[data-wc-panel=true] .output{font-size:14px;max-height:160px;scrollbar-width:auto}html[data-wc-panel=true] .output::-webkit-scrollbar{width:18px;height:18px}
+html[data-wc-panel=true] .auth{min-height:100%;padding:10px}html[data-wc-panel=true] .auth-panel{max-width:none;padding:12px}
+html[data-wc-panel=true] .auth-panel .brand,html[data-wc-panel=true] .auth-panel>.eyebrow,html[data-wc-panel=true] .auth-panel>.muted,html[data-wc-panel=true] .auth-panel>.help-link{display:none}
+html[data-wc-panel=true] .auth-panel h1{font-size:22px;margin:0 0 10px}html[data-wc-panel=true] .auth-panel>p{font-size:15px;margin:6px 0}
+.panel-home{padding:8px 10px}.panel-home header{display:flex;justify-content:space-between;align-items:center;gap:8px;height:40px}
+.panel-home header>a{display:flex;align-items:center;min-height:40px;padding:0 12px;border:1px solid #3c697f;border-radius:8px}
+.panel-home nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+.panel-home nav>a{display:flex;flex-direction:column;justify-content:center;min-height:59px;padding:5px 12px;background:#173b51;border:1px solid #397a91;border-radius:9px;color:#f1f9fc;touch-action:manipulation}
+.panel-home nav strong{font-size:18px}.panel-home nav small{font-size:13px;color:#acd5df}.panel-home p{font-size:12px;margin:7px 0}
+.panel-page-menu label{display:flex;align-items:center;gap:10px}.panel-page-menu select{flex:1;min-width:0}
+html[data-wc-panel=true][data-wc-editing=true] .field:not(.panel-active-field),html[data-wc-panel=true][data-wc-editing=true] .top,html[data-wc-panel=true][data-wc-editing=true] .panel-page-menu{display:none}
+html[data-wc-panel=true][data-wc-editing=true] .panel-active-field{position:fixed;top:2px;left:8px;right:8px;z-index:100;background:#101f2e;margin:0;padding:2px;gap:0;max-width:none;min-width:0}
+html[data-wc-panel=true][data-wc-editing=true] .panel-active-field>span{font-size:16px;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+html[data-wc-panel=true][data-wc-editing=true] .panel-active-field textarea{height:44px;min-height:44px}
+.panel-edit-actions{display:flex;gap:6px;margin-top:3px}.panel-edit-actions button{flex:1;min-height:44px!important}
+html[data-wc-panel=true] ::-webkit-scrollbar,html[data-wc-panel=true]::-webkit-scrollbar{width:28px;height:28px}
+html[data-wc-panel=true] ::-webkit-scrollbar-track,html[data-wc-panel=true]::-webkit-scrollbar-track{background:#102334;border:1px solid #397a91}
+html[data-wc-panel=true] ::-webkit-scrollbar-thumb,html[data-wc-panel=true]::-webkit-scrollbar-thumb{background:#72bccb;border:4px solid #102334;border-radius:12px;min-height:44px}
+html[data-wc-panel=true] .output::-webkit-scrollbar{width:28px;height:28px}
+html[data-wc-panel=true] .panel-select-dialog{position:fixed;inset:0;z-index:1000;display:flex;flex-direction:column;background:#102334;padding:6px;overscroll-behavior:contain}
+.panel-select-dialog header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 0 6px;flex-shrink:0}.panel-select-dialog header strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.panel-select-dialog header button{min-width:88px}.panel-select-options{overflow-y:auto;min-height:0;flex:1;touch-action:pan-y}
+.panel-select-options button{display:block;width:100%;text-align:left;min-height:48px;margin:0 0 4px;padding:8px 12px;border:1px solid #397a91;background:#173b51;color:#f1f9fc;white-space:normal}
+.panel-select-options button[aria-selected=true]{background:#286778;border:2px solid #a0e8ef}.panel-select-options button:disabled{opacity:.5}
+
+html[data-wc-panel=true][data-wc-picker=true]{overflow:hidden}
+
+/* The built-in Slate panel is 320x240; keep touch targets and scroll the page. */
+@media(max-width:360px){
+ html[data-wc-panel=true] .panel-home{padding:2px 6px}
+ html[data-wc-panel=true] .panel-home header{height:auto;min-height:44px;margin-bottom:3px}
+ html[data-wc-panel=true] .panel-home header strong{font-size:14px}
+ html[data-wc-panel=true] .panel-home header>a{font-size:13px;padding:0 8px;min-height:44px;white-space:nowrap}
+ html[data-wc-panel=true] .panel-home nav{gap:4px}
+ html[data-wc-panel=true] .panel-home nav>a{min-height:44px;padding:2px 8px}
+ html[data-wc-panel=true] .panel-home nav strong{font-size:15px}
+ html[data-wc-panel=true] .panel-home nav small{display:none}
+ html[data-wc-panel=true] .wired-touch-tile{margin-top:4px;padding:4px 7px;gap:2px}
+ html[data-wc-panel=true] .wired-snr-strip{grid-template-columns:repeat(4,minmax(0,1fr));gap:3px}
+ html[data-wc-panel=true] .wired-snr-mini{gap:2px;font-size:10px}
+ html[data-wc-panel=true] .wired-snr-track{min-width:8px;height:5px}
+ html[data-wc-panel=true] .wired-tile-meta{font-size:10px}
+ html[data-wc-panel=true] .actions{flex-wrap:wrap}
+ html[data-wc-panel=true] .main{padding:4px 6px}
+ html[data-wc-panel=true] .card{padding:8px 10px;margin-bottom:8px}
+ html[data-wc-panel=true] .wired-kv{padding:6px 8px}
+ html[data-wc-panel=true] .wired-kv-grid{gap:6px;margin:6px 0}
+ html[data-wc-panel=true] .panel-select-dialog header strong{font-size:14px}
+ html[data-wc-panel=true] .panel-active-field{left:4px!important;right:4px!important}
+}
+
+/* Full-screen Slate QWERTY keyboard, served under the normal CSP. */
+
+  #wc-slate-keyboard{position:fixed;inset:0;z-index:2147483647;display:grid;grid-template-rows:44px 20px 1fr;background:#102334;color:#e5f7fb;font:16px system-ui;box-sizing:border-box;overflow:hidden}
+  #wc-slate-keyboard *{box-sizing:border-box;min-width:0}
+  #wc-slate-keyboard header{display:grid;grid-template-columns:repeat(4,1fr);height:44px}
+  #wc-slate-keyboard header.wc-secret-header{grid-template-columns:repeat(5,1fr)}
+  #wc-slate-keyboard button{margin:0;padding:0;min-height:44px;min-width:44px;border:1px solid #397a91;border-radius:3px;background:#173b51;color:#e5f7fb;font:600 16px system-ui;touch-action:manipulation}
+  #wc-slate-keyboard button:active{background:#35748e}
+  #wc-slate-keyboard .wc-key-preview{height:20px;line-height:20px;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 4px}
+  #wc-slate-keyboard .wc-key-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));grid-template-rows:repeat(4,minmax(44px,1fr));min-height:176px}
+  #wc-slate-keyboard .wc-key-grid button{font-size:23px;font-weight:500}
+  #wc-slate-keyboard .wc-key-grid.wc-qwerty{display:grid;grid-template-columns:1fr}
+  #wc-slate-keyboard .wc-key-row{display:flex;justify-content:center;min-height:44px}
+  #wc-slate-keyboard .wc-key-row button{min-width:0;width:10%;min-height:44px}
+  #wc-slate-keyboard .wc-key-row.wc-key-space button{width:48px;min-width:44px}
+  #wc-slate-keyboard .wc-key-row.wc-key-space button:nth-child(3){flex:1}
+
+
+html[data-wc-slate-keyboard=true]{overflow:hidden!important;scrollbar-gutter:auto!important}
+html[data-wc-slate-keyboard=true] body{overflow:hidden!important}
+
+/* Compact 320x240 Wired / 10GBASE-T SNR touch tile */
+.wired-touch-tile{display:flex;flex-direction:column;gap:4px;margin-top:6px;padding:6px 8px;min-height:44px;background:#102334;border:1px solid #397a91;border-radius:9px;color:#f1f9fc;text-decoration:none;touch-action:manipulation;min-width:0}
+.wired-tile-head{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.wired-tile-head strong{font-size:13px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.wired-pill{flex:0 0 auto;font-size:11px;font-weight:700;padding:1px 6px;border-radius:999px;border:1px solid #397a91;background:#173b51;color:#cdeef5}
+.wired-pill.wired-pass{border-color:#326054;background:#122e29;color:#83e0cc}
+.wired-pill.wired-warn{border-color:#805a36;background:#352716;color:#ffbc7f}
+.wired-pill.wired-fail{border-color:#a5605d;background:#3d2228;color:#ffd0ce}
+.wired-pill.wired-down{border-color:#3b5265;background:#162736;color:#9eb2c5}
+.wired-snr-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;min-width:0}
+.wired-snr-mini{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:3px;font-size:11px;min-width:0}
+.wired-snr-lbl{color:#9eb2c5;font-weight:600}
+.wired-snr-val{font-variant-numeric:tabular-nums;color:#e8f1f7}
+.wired-snr-track{display:block;height:6px;background:#091626;border:1px solid #24394a;border-radius:999px;overflow:hidden;min-width:12px}
+.wired-snr-fill{display:block;height:100%;background:#53d4cc}
+.wired-snr-fill.wired-pass{background:#53d4cc}
+.wired-snr-fill.wired-warn{background:#ffbc7f}
+.wired-snr-fill.wired-fail{background:#ff7a7a}
+.wired-tile-meta{font-size:11px;line-height:1.25;color:#acd5df;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:0}
+@media(max-width:360px){
+ html[data-wc-panel=true] .wired-touch-tile{margin-top:4px;padding:4px 7px}
+}

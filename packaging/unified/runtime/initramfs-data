@@ -1,0 +1,81 @@
+#!/bin/sh
+# local-bottom: mount persistent identity before systemd reads machine-id.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+set -e
+. /scripts/functions
+rootdev=$(readlink -f "$ROOT")
+case "$rootdev" in
+    /dev/mmcblk*p5|/dev/mmcblk*p6) data="${rootdev%?}7" ;;
+    # Only the Cubie A7Z boots from a SCSI disk (its UFS); its partitions have no 'p'.
+    /dev/sd[a-z]5|/dev/sd[a-z]6)
+        case " $(tr '\000' ' ' </proc/device-tree/compatible 2>/dev/null) " in
+            *' radxa,cubie-a7z '*) data="${rootdev%?}7" ;;
+            *) panic 'WLAN Commander: unsupported root device'; exit 1 ;;
+        esac ;;
+    *) panic 'WLAN Commander: unsupported root device'; exit 1 ;;
+esac
+mkdir -p "$rootmnt/data"
+mount -t ext4 "$data" "$rootmnt/data" || {
+    # Linux leaves out a partition that starts behind the end of the card.
+    [ -b "$data" ] || panic 'WLAN Commander: this card is too small. Write the image to a card of 16 GB or more.'
+    panic 'WLAN Commander: persistent data could not be mounted'; exit 1;
+}
+# A new file gets its name once it is on the card. A power cut left an empty one before, and an empty
+# machine-id or login stops every later start.
+keep() { sync; mv "$1.new" "$1"; }
+umask 077
+mkdir -p "$rootmnt/data/identity/ssh" "$rootmnt/data/settings" \
+    "$rootmnt/data/settings/bluetooth" "$rootmnt/data/captures" \
+    "$rootmnt/data/wlan-commander" "$rootmnt/data/home/wlanpi"
+mkdir -p "$rootmnt/data/tools/profiler/reports" "$rootmnt/data/tools/kismet/captures"
+if [ ! -s "$rootmnt/data/settings/profiler.ini" ]; then
+    cp "$rootmnt/usr/share/wc-unified/defaults/profiler.ini" "$rootmnt/data/settings/profiler.ini.new" || {
+        panic 'WLAN Commander: tool settings could not be initialized'; exit 1;
+    }
+    keep "$rootmnt/data/settings/profiler.ini"
+fi
+if [ ! -e "$rootmnt/data/settings/bluetooth-power" ]; then
+    printf '1\n' >"$rootmnt/data/settings/bluetooth-power"
+fi
+identity="$rootmnt/data/identity/machine-id"
+if [ ! -s "$identity" ]; then
+    tr -d '\n-' </proc/sys/kernel/random/uuid >"$identity.new"
+    printf '\n' >>"$identity.new"
+    keep "$identity"
+fi
+if ! grep -Eq '^[0-9a-f]{32}$' "$identity"; then
+    panic 'WLAN Commander: persistent machine identity is invalid'; exit 1
+fi
+credentials="$rootmnt/data/settings/login-shadow"
+# Only a first start may make the login from the image: later it would bring back the published password.
+if [ ! -e "$credentials" ] || { [ ! -s "$credentials" ] && [ ! -e "$rootmnt/data/identity/wc-setup.json" ]; }; then
+    grep '^wlanpi:' "$rootmnt/etc/shadow" >"$credentials.new"
+    # The first userspace boot replaces the image's shared password before
+    # opening SSH or the web UI. Upgraded devices already have login-shadow.
+    touch "$rootmnt/data/identity/wc-factory-login"
+    keep "$credentials"
+fi
+if ! awk -F: 'NF == 9 && $1 == "wlanpi" { ok++ } END { exit !(NR == 1 && ok == 1) }' "$credentials"; then
+    panic 'WLAN Commander: persistent login credentials are invalid'; exit 1
+fi
+# Both bootloaders request a writable root. Keep it writable for system services.
+mount -o remount,rw "$rootmnt" || { panic 'WLAN Commander: root could not be made writable'; exit 1; }
+# Preserve the new image's system accounts, replacing only the sensor login.
+cp -p "$rootmnt/etc/shadow" "$rootmnt/etc/shadow.wc-new"
+awk -F: 'NR == FNR { saved=$0; next } $1 == "wlanpi" { $0=saved } { print }' \
+    "$credentials" "$rootmnt/etc/shadow" >"$rootmnt/etc/shadow.wc-new"
+mv "$rootmnt/etc/shadow.wc-new" "$rootmnt/etc/shadow"
+if [ ! -e "$rootmnt/data/home/wlanpi/.wc-initialized" ]; then
+    cp -a "$rootmnt/usr/share/wc-unified/home/." "$rootmnt/data/home/wlanpi/" || {
+        panic 'WLAN Commander: persistent home initialization failed'; exit 1;
+    }
+    touch "$rootmnt/data/home/wlanpi/.wc-initialized"
+fi
+chown 0:0 "$rootmnt/data/identity" "$rootmnt/data/settings" "$rootmnt/data/wlan-commander"
+chmod 700 "$rootmnt/data/settings" "$rootmnt/data/wlan-commander"
+chmod 755 "$rootmnt/data" "$rootmnt/data/identity" "$rootmnt/data/home"
+chmod 444 "$identity"
+chmod 600 "$credentials"
+sync

@@ -1,0 +1,2753 @@
+#!/usr/bin/python3
+"""On-device update orchestrator for WLAN Commander sensors.
+
+It finds a published version, downloads it, checks it, and writes it to the half of the card that is not in
+use. The owner starts the install; there is no automatic one. After one restart `confirm` tests the new
+version and keeps it, or asks for the restart that brings the previous one back. `wc-trial-guard` does the
+same when a trial hangs.
+
+A signed `.deb` can be installed too, without a restart.
+
+States, files and the format of update.json: vendor/wlanpiplus/packaging/wc-update/README.md
+"""
+import argparse
+from contextlib import contextmanager
+import errno
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+USER_AGENT = 'wlan-commander-sensor (wc-update)'
+SCHEMA = 1
+DEFAULT_CATALOGUE_URL = 'https://wlancommander.com/releases.json'
+
+# A catalogue has a few kilobytes. Anything larger is damaged or hostile and is not read.
+MAX_CATALOGUE_BYTES = 140_000
+
+# A signature is a few hundred bytes and a PKCS#7 a few thousand. The catalogue
+# gives no size for either, so this is what stops an endless reply.
+MAX_SIGNATURE_BYTES = 1024 * 1024
+
+# Failures that waiting can cure. Right after a start the network is often not ready, so the check is tried
+# again after 1, 2, 4… minutes, up to the normal pace.
+RETRY_SOON = ('catalogue_unreachable', 'catalogue_invalid', 'download_failed', 'short_download', 'not_the_update')
+RETRY_FIRST_SECONDS = 60
+
+# States written to update.json. Anything not in this set is a bug.
+STATES = (
+    'idle',              # nothing known yet, or nothing to do
+    'up_to_date',        # checked, installed == published
+    'update_available',  # newer version published, nothing downloaded
+    'downloading',
+    'downloaded',        # bytes on disk, not yet verified
+    'verifying',
+    'staging',           # update-alternate-partition running
+    'ready',             # staged into the inactive set, awaiting the user
+    'installing',        # safety checks passed; tryboot issued, reboot imminent
+    'confirming',        # booted into the new set, health checks running
+    'committed',         # commit-current-partition succeeded
+    # A newer image exists, but this sensor has the old two-partition layout. Packages still work.
+    'reflash_required',
+    # Another version has to be installed first, because of a new signing key or a new layout. The catalogue
+    # does not say which, so this does not claim that a reflash is needed.
+    'prerequisite_required',
+    # An older version was asked for. Its signature is fine, so only the version keeps it out. Only `stage`
+    # says this: a check that finds an older version published says "up_to_date", because nothing was
+    # refused.
+    'downgrade_refused',
+    'failed',
+)
+
+# An install outranks the check in the background: while one is under way, and after it failed or is ready,
+# a failed check does not replace its state. The check's own result is always in `catalogue`.
+TRANSACTION_RUNNING = ('verifying', 'staging', 'installing', 'confirming')
+TRANSACTION_SETTLED = ('ready', 'committed', 'failed')
+# After this long without a word, whoever wrote the state is taken for dead.
+TRANSACTION_HOLD_MS = 3 * 3600 * 1000
+
+# The exit codes of verify-artifact.sh. Each has its own meaning for the owner: 5 is worth another try, 8
+# never is, and 3 is a fault of the installed image, not of the download.
+VERIFY_EXITS = {
+    0: 'ok',
+    2: 'verifier_usage',
+    3: 'image_cannot_verify',   # no pinned key on this image -- fail closed
+    4: 'artifact_unreadable',
+    5: 'signature_invalid',     # retry is reasonable
+    6: 'chain_invalid',         # only reachable when the clock IS trusted
+    7: 'no_openssl',
+    8: 'key_too_old',           # intact, but no pinned key matches; retry is pointless
+    # Not a verdict: it did not finish, so nothing is known about the file.
+    124: 'verify_timeout',
+    126: 'verifier_unusable',
+    127: 'verifier_missing',
+}
+
+
+def verify_timeout_for(env, artifact):
+    """Seconds for the signature check: a base plus size / rate.
+
+    The file is read up to three times, so the speed of the card decides. The default is two minutes plus
+    one second for each 10 MB.
+    """
+    floor = env.number('WC_UPDATE_VERIFY_TIMEOUT_BASE', 120)
+    rate = env.number('WC_UPDATE_VERIFY_BYTES_PER_SECOND', 10 * 1000 * 1000)
+    try:
+        size = Path(artifact).stat().st_size
+    except OSError:
+        size = 0
+    return floor + int(size / max(1, rate))
+
+
+# --------------------------------------------------------------------------
+# version comparison
+#
+# The apps compare versions by the same rules, so that they never offer what the sensor refuses.
+# test_wc_update.py holds the shared cases.
+# --------------------------------------------------------------------------
+
+def numeric_parts(version):
+    """Dotted numeric components, or None if the version is not that shape.
+
+    Tolerates a leading `v` and a trailing suffix on the *final* component
+    (`v25.10.2-kali` -> [25, 10, 2]). A `+build` marker makes the whole version
+    non-numeric: the ESP32's `2026.09.07+1876915` carries a build hash that no
+    ordering can be read from, and inventing one would be worse than admitting
+    it is unknown.
+    """
+    if not isinstance(version, str):
+        return None
+    v = version.strip().lstrip('vV')
+    if not v or '+' in v:
+        return None
+    fields = v.split('.')
+    parts = []
+    for index, raw in enumerate(fields):
+        digits = ''
+        for c in raw:
+            if not c.isdigit() or not c.isascii():
+                break
+            digits += c
+        if not digits or len(digits) > 18:
+            return None
+        rest = raw[len(digits):]
+        # A suffix is only tolerated on the last component: `1.0-rc.3` is not an ordering.
+        if rest and index + 1 != len(fields):
+            return None
+        if rest and rest[0] not in '-_~':
+            return None
+        parts.append(int(digits))
+    return parts or None
+
+
+# The files a release puts in the download folder: the image or package, its
+# signatures, and an unfinished download (.part) or upload from the phone (.wcpart)
+# of any of them.
+RELEASE_FILE = re.compile(r'wlan-commander-(?:sensor|go)-(\d+(?:\.\d+)+)(?:-[A-Za-z0-9._-]+)?'
+                          r'\.(?:img\.xz|deb)(?:\.(?:sig|p7))?(?:\.(?:part|wcpart))?$')
+# A file changed more recently than this may still be on its way from a phone.
+STILL_SENDING_SECONDS = 3600
+
+
+def compare_versions(installed, latest):
+    """'up_to_date' | 'update_available' | 'newer' | 'unknown'."""
+    if installed == latest:
+        return 'up_to_date'
+    a, b = numeric_parts(installed), numeric_parts(latest)
+    if a is None or b is None:
+        # Unequal is not evidence of older. Without an ordering this is genuinely
+        # unknown, and only the catalogue's known_versions can resolve it.
+        return 'unknown'
+    for i in range(max(len(a), len(b))):
+        x = a[i] if i < len(a) else 0
+        y = b[i] if i < len(b) else 0
+        if x != y:
+            return 'newer' if x > y else 'update_available'
+    # Numerically equal but textually different (1.0 vs 1.0.0). Not grounds for nagging.
+    return 'up_to_date'
+
+
+def compare_with_known(installed, latest, known):
+    """compare_versions, with the catalogue's published list resolving the unorderable case.
+
+    Consulted only where the numeric compare failed, so it can never override an
+    ordering; an empty list leaves the answer unknown. A board built from a local
+    tree reports a version nobody published, and telling its owner it is out of
+    date would be the wrong answer to the right question.
+    """
+    state = compare_versions(installed, latest)
+    known = known if isinstance(known, list) else []
+    if state == 'unknown' and any(str(k).strip() == installed for k in known):
+        return 'update_available'
+    return state
+
+
+# --------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------
+
+def read_text(path):
+    try:
+        return Path(path).read_text(errors='replace').replace('\x00', '')
+    except (OSError, UnicodeError):
+        return None
+
+
+def atomic_json(path, value, mode=0o644, durable=False):
+    """Write JSON so a reader never sees a half-written file.
+
+    `durable` is for the records on the card that the next start depends on: without
+    it, a power cut soon after can leave the new name with nothing in it.
+
+    wc-panel and the phone app both poll update.json while a download is running,
+    so a plain open()/write() would hand them a truncated document about as often
+    as a complete one.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Status polling can overlap the daemon/health writer. Each invocation must
+    # own its staging file; a shared .tmp can be renamed by another writer.
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=path.parent,
+                                        prefix='.' + path.name + '.',
+                                        suffix='.tmp', delete=False) as f:
+            temporary = Path(f.name)
+            json.dump(value, f, separators=(',', ':'), sort_keys=True)
+            f.write('\n')
+            if durable:
+                f.flush()
+                os.fsync(f.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+        if durable:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def load_json(path, default=None):
+    text = read_text(path)
+    if not text:
+        return default
+    try:
+        return json.loads(text)
+    except ValueError:
+        return default
+
+
+def sha256_file(path, chunk=1024 * 1024):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        while True:
+            block = f.read(chunk)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+
+def read_cmdline(path):
+    """/proc/<pid>/cmdline as a list of arguments.
+
+    Not read_text(): that removes NUL, which separates the arguments here.
+    """
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return []
+    return [part.decode('utf-8', errors='replace')
+            for part in raw.split(b'\x00') if part]
+
+
+def last_line(text):
+    """The last non-blank line of a helper's output, which is where its one-line reason is."""
+    lines = [line.strip() for line in (text or '').splitlines() if line.strip()]
+    return lines[-1] if lines else ''
+
+
+def parse_env_file(text):
+    """Shell-style KEY=value, the format of /etc/wlan-commander-release and
+    /etc/default/wc-update. Not a shell: no expansion, no command substitution."""
+    out = {}
+    for line in (text or '').splitlines():
+        line = line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, value = line.split('=', 1)
+        value = value.strip().strip('"').strip("'").strip()
+        if value:
+            out[key.strip()] = value
+    return out
+
+
+def is_true(value, default=True):
+    if value is None:
+        return default
+    return str(value).strip().lower() not in ('off', '0', 'no', 'false', '')
+
+
+class Failure(Exception):
+    """A refusal with a one-line reason, for update.json instead of a traceback.
+
+    `kind` is a fixed word beside it, so that nobody has to understand the sentence to know what to do.
+    """
+
+    def __init__(self, message, kind='error'):
+        super().__init__(message)
+        self.kind = kind
+
+
+# --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# environment: every absolute path goes through Env, so that the tests can use a temporary folder
+# --------------------------------------------------------------------------
+
+class Env:
+    def __init__(self, root='/', environ=None, runner=None):
+        self.root = Path(root)
+        self.environ = dict(os.environ if environ is None else environ)
+        self._run = runner or self._default_runner
+        self.config = {}
+        self.config.update(parse_env_file(read_text(self.path('etc/default/wc-update'))))
+        # The environment wins over the file: systemd hands the file in as the
+        # environment anyway, and it lets a test or an operator override one key.
+        for key in list(self.environ):
+            if key.startswith('WC_UPDATE_') or key == 'WC_UPDATE_CHANNEL':
+                self.config[key] = self.environ[key]
+
+    # -- paths -------------------------------------------------------------
+    def path(self, relative):
+        return self.root / str(relative).lstrip('/')
+
+    @property
+    def release_file(self):
+        return self.path('etc/wlan-commander-release')
+
+    @property
+    def runtime_state(self):
+        return self.path('run/wlan-commander/update.json')
+
+    @property
+    def download_dir(self):
+        return self.path(self.setting('WC_UPDATE_DOWNLOAD_DIR', '/data/updates'))
+
+    @property
+    def state_dir(self):
+        """Records that have to survive the change to the other system half, so they are on the shared
+        partition.
+
+        shared_state() says whether they are. If not, `confirm` uses boot-info alone.
+        """
+        return self.path(self.setting('WC_UPDATE_STATE_DIR', '/data/wlan-commander/update'))
+
+    # -- config ------------------------------------------------------------
+    def setting(self, key, default=None):
+        value = self.config.get(key)
+        return default if value is None or value == '' else value
+
+    def flag(self, key, default=True):
+        return is_true(self.config.get(key), default)
+
+    def number(self, key, default):
+        try:
+            return int(str(self.setting(key, default)).strip())
+        except (TypeError, ValueError):
+            return default
+
+    # -- process execution -------------------------------------------------
+    @staticmethod
+    def _default_runner(argv, timeout=60, extra_environment=None):
+        completed = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                                   env=dict(os.environ, **(extra_environment or {})))
+        return completed.returncode, completed.stdout, completed.stderr
+
+    def run(self, argv, timeout=60, extra_environment=None):
+        """(returncode, stdout, stderr). A missing helper is a refusal, not a traceback.
+
+        124 means a timeout, as in `timeout(1)`: the helper did not say no, it did not answer.
+        """
+        try:
+            return self._run(argv, timeout=timeout, extra_environment=extra_environment)
+        except FileNotFoundError:
+            return 127, '', 'not found: ' + argv[0]
+        except subprocess.TimeoutExpired:
+            return 124, '', 'timed out after %s s' % timeout
+        except (OSError, subprocess.SubprocessError) as e:
+            return 126, '', str(e)
+
+    def shared_state(self):
+        """True when state_dir is on a filesystem other than the root we booted from.
+
+        Uses st_dev rather than /proc/mounts: a bind mount, a symlink and a real
+        partition all answer correctly, and there is nothing to parse.
+        """
+        try:
+            return os.stat(self.state_dir).st_dev != os.stat(self.path('/')).st_dev
+        except OSError:
+            return False
+
+
+# --------------------------------------------------------------------------
+# what this unit physically is
+# --------------------------------------------------------------------------
+
+def mount_entry(env, logical_path):
+    """(mountpoint, fstype, source) of the file system that holds `logical_path`.
+
+    Not an Env.path(): with --root the two differ, and the mount table knows the real one. The fields of
+    mountinfo are split at " - ", because the number of fields before it varies.
+    """
+    text = read_text(env.path('proc/self/mountinfo'))
+    if not text:
+        return None
+    best = None
+    target = '/' + str(logical_path).strip('/')
+    for line in text.splitlines():
+        if ' - ' not in line:
+            continue
+        left, right = line.split(' - ', 1)
+        left, right = left.split(), right.split()
+        if len(left) < 5 or len(right) < 2:
+            continue
+        mountpoint = left[4]
+        if target == mountpoint or target.startswith(mountpoint.rstrip('/') + '/'):
+            if best is None or len(mountpoint) > len(best[0]):
+                best = (mountpoint, right[0], right[1])
+    return best
+
+
+def partition_layout(env):
+    """Whether this sensor has two system halves.
+
+    Older images have two partitions and can't be changed over the air. That is no error, but it has to be
+    said plainly.
+
+    boot-info knows best. Without its answer the partitions of the system disk are looked at: 2, 3, 5 and 6
+    have to be there. Which half is active is never worked out here.
+    """
+    result = {'ab': None, 'disk': None, 'partitions': [], 'detail': 'not determined'}
+
+    entry = mount_entry(env, '/')
+    source = entry[2] if entry else None
+    if source and source.startswith('/dev/'):
+        name = source[len('/dev/'):]
+        disk = re.sub(r'p?\d+$', '', name)
+        base = env.path('sys/class/block') / disk
+        if base.is_dir():
+            numbers = []
+            for child in sorted(base.iterdir()):
+                match = re.match(re.escape(disk) + r'p?(\d+)$', child.name)
+                if match and child.is_dir():
+                    numbers.append(int(match.group(1)))
+            result['disk'] = disk
+            result['partitions'] = sorted(numbers)
+            if numbers:
+                needed = {2, 3, 5, 6}
+                have = needed.issubset(set(numbers))
+                result['ab'] = have
+                result['detail'] = (
+                    '%s has %d partitions (%s); the A/B set %s'
+                    % (disk, len(numbers), ','.join(str(n) for n in sorted(numbers)),
+                       'is present' if have else 'is not: needs 2,3,5,6'))
+        else:
+            result['detail'] = 'no sysfs entry for %s' % disk
+    else:
+        result['detail'] = 'could not read the root filesystem source from mountinfo'
+    return result
+
+
+# --------------------------------------------------------------------------
+# what is installed, and what is published
+# --------------------------------------------------------------------------
+
+def installed_image(env):
+    """Product and version from /etc/wlan-commander-release.
+
+    Absence is not fatal and not a guess: product '' and version None mean the
+    device did not say, which every caller below treats as 'cannot compare'
+    rather than as 'up to date'.
+    """
+    fields = parse_env_file(read_text(env.release_file))
+    return {
+        'product': env.setting('WC_UPDATE_PRODUCT', fields.get('WC_PRODUCT', '')),
+        'version': fields.get('WC_VERSION'),
+        'image': fields.get('WC_IMAGE'),
+        'commit': fields.get('WC_COMMIT'),
+        'built': fields.get('WC_BUILT'),
+    }
+
+
+def fetch_catalogue(env, source=None):
+    """The catalogue of published versions, as a dict.
+
+    `source` is a file that a phone brought, or an address. Both go through the same checks.
+    """
+    source = source or env.setting('WC_UPDATE_CATALOGUE_URL', DEFAULT_CATALOGUE_URL)
+    if '://' not in str(source):
+        body = read_text(source)
+        if body is None:
+            raise Failure('catalogue not readable: ' + str(source),
+                          kind='catalogue_unreachable')
+    else:
+        timeout = env.number('WC_UPDATE_HTTP_TIMEOUT', 30)
+        try:
+            # The server in front of the catalogue refuses Python's default agent with 403, so say who is
+            # asking.
+            request = urllib.request.Request(
+                str(source), headers={'User-Agent': USER_AGENT})
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                # Read one byte past the cap so an oversized body is detected
+                # rather than silently truncated into a parse error.
+                raw = response.read(MAX_CATALOGUE_BYTES + 1)
+        except (http.client.HTTPException, OSError, ValueError) as e:
+            raise Failure('catalogue fetch failed: ' + network_reason(e), kind='catalogue_unreachable')
+        if len(raw) > MAX_CATALOGUE_BYTES:
+            raise Failure('catalogue larger than %d bytes' % MAX_CATALOGUE_BYTES, kind='catalogue_invalid')
+        body = raw.decode('utf-8', errors='replace')
+    if len(body) > MAX_CATALOGUE_BYTES:
+        raise Failure('catalogue larger than %d bytes' % MAX_CATALOGUE_BYTES, kind='catalogue_invalid')
+    try:
+        value = json.loads(body)
+    except (ValueError, RecursionError) as e:
+        raise Failure('catalogue is not JSON: ' + str(e), kind='catalogue_invalid')
+    if not isinstance(value, dict):
+        raise Failure('catalogue is not an object', kind='catalogue_invalid')
+    return value
+
+
+def network_reason(error):
+    """What went wrong on the network, in one line. A wrong clock looks like a bad certificate."""
+    text = str(error) or type(error).__name__
+    cause = getattr(error, 'reason', None)
+    cause = cause if isinstance(cause, OSError) else error
+    # Without a working name server the image's name lookup fails with EBUSY, "Device or
+    # resource busy", which sends its reader to look for a busy device.
+    if isinstance(cause, socket.gaierror) or getattr(cause, 'errno', None) == errno.EBUSY:
+        return 'this sensor cannot reach the Internet: no name server answered [%s]' % text
+    if getattr(cause, 'errno', None) in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EHOSTDOWN):
+        return 'this sensor cannot reach the Internet [%s]' % text
+    if 'certificate is not yet valid' in text or 'certificate has expired' in text:
+        text += ' (the clock of this sensor says %s; if that is wrong, set the time first)' % (
+            time.strftime('%Y-%m-%d %H:%M'))
+    return text
+
+
+SENSOR = 'wlan-commander-sensor'
+LINES = ('stable', 'beta')
+
+
+def update_line(env):
+    """'stable' or 'beta': the owner's choice, else a setting, else the line the running image belongs to.
+
+    The choice is on /data, so it stays with the sensor through every update. WC_UPDATE_CHANNEL is not asked:
+    every image up to 2.1.62 was set to beta there, and an owner's edited file is carried into the next one.
+    """
+    chosen = load_json(env.state_dir / 'line.json')
+    for value in (chosen.get('line') if isinstance(chosen, dict) else None, env.setting('WC_UPDATE_LINE'),
+                  parse_env_file(read_text(env.release_file)).get('WC_CHANNEL')):
+        if value in LINES:
+            return value
+    return 'stable'
+
+
+def sensor_entry(env, catalogue):
+    """The newest version for the line this sensor follows.
+
+    `wlan-commander-sensor` is the stable one. Its channel says "beta" for ever, because sensors up to 2.1.62
+    take no other word, so it is not looked at. Betas are in an entry of their own, which those do not know.
+    On the beta line the higher of the two counts: a finished stable version replaces the beta before it.
+    """
+    found = catalogue.get(SENSOR)
+    found = found if isinstance(found, dict) else None
+    if update_line(env) == 'beta':
+        beta = catalogue.get(SENSOR + '-beta')
+        if isinstance(beta, dict) and (found is None or compare_versions(
+                found.get('version'), beta.get('version')) == 'update_available'):
+            return beta
+    return found
+
+
+def catalogue_entry(env, catalogue, product):
+    """The entry for `product`, or None. An entry without a channel is stable."""
+    if (product or '').strip() == SENSOR:
+        return sensor_entry(env, catalogue)
+    entry = catalogue.get((product or '').strip())
+    if not isinstance(entry, dict):
+        return None
+    want = str(env.setting('WC_UPDATE_CHANNEL', 'stable')).strip()
+    have = str(entry.get('channel') or 'stable').strip()
+    if want != 'any' and have != want:
+        return None
+    return entry
+
+
+def check(env, catalogue=None, source=None):
+    """Compare what is installed against what is published. Pure decision, no side effects."""
+    image = installed_image(env)
+    result = {
+        'product': image['product'],
+        'installed': image['version'],
+        'latest': None,
+        'comparison': 'unknown',
+        'download_url': None,
+        'sha256': None,
+        'sig_url': None,
+        'sig_chain_url': None,
+        'size_bytes': None,
+        'notes_url': None,
+        'catalogue_checked_at': None,
+        'reason': None,
+    }
+    if catalogue is None:
+        catalogue = fetch_catalogue(env, source)
+    transition = (catalogue.get(image['product']) or {})
+    bridge = transition.get('kernel_bridge') if isinstance(transition, dict) else None
+    sources = bridge.get('source_versions') if isinstance(bridge, dict) else None
+    # Only a sensor the bridge is for has to be measured. For every other one the catalogue stays as it is,
+    # and a measurement that fails must not fail its check.
+    if (image['product'] == 'wlan-commander-sensor' and isinstance(sources, list)
+            and image['version'] in sources):
+        try:
+            sys.path.insert(0, str(env.path('usr/local/lib/wc-unified')))
+            from wc_update_route import select_catalogue, runtime_context
+            context = runtime_context()
+            if (context.get('product') != image['product']
+                    or context.get('installed_version') != image['version']):
+                raise ValueError('installed image changed while checking; refresh and retry')
+            catalogue = select_catalogue(catalogue, context)
+        except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError,
+                subprocess.SubprocessError) as error:
+            raise Failure('update prerequisite could not be selected: ' + str(error),
+                          kind='prerequisite_unverifiable')
+    checked_at = catalogue.get('checked_at')
+    if isinstance(checked_at, str) and checked_at.strip():
+        result['catalogue_checked_at'] = checked_at.strip()
+
+    if not image['product']:
+        result['reason'] = 'no WC_PRODUCT in ' + str(env.release_file)
+        return result
+    entry = catalogue_entry(env, catalogue, image['product'])
+    if entry is None:
+        result['reason'] = 'catalogue lists no %s on channel %s' % (
+            image['product'], env.setting('WC_UPDATE_CHANNEL', 'stable'))
+        return result
+
+    latest = entry.get('version')
+    result['latest'] = latest.strip() if isinstance(latest, str) and latest.strip() else None
+    for key in ('download_url', 'sig_url', 'sig_chain_url', 'notes_url', 'sha256'):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            result[key] = value.strip()
+    size = entry.get('size_bytes')
+    if type(size) is int and size > 0:
+        result['size_bytes'] = size
+    if not re.match(r'https?://', result['download_url'] or ''):
+        result['download_url'] = None
+
+    if not image['version']:
+        result['reason'] = 'device reports no WC_VERSION'
+        return result
+    if not result['latest']:
+        result['reason'] = 'catalogue entry has no version'
+        return result
+
+    minimum = entry.get('minimum_supported_version')
+    if isinstance(minimum, str) and minimum.strip():
+        if compare_versions(image['version'], minimum.strip()) == 'update_available':
+            result['comparison'] = 'unsupported'
+            # A new signing key: release N holds the old and the new key and is signed with the old one; N+1
+            # is signed with the new one, so only a sensor on N can check it. Nothing is wrong with the
+            # download, and the text has to say so.
+            result['reason'] = (
+                '%s requires at least %s to be installed first; this unit is on %s. '
+                'Nothing is wrong with the download -- install %s, then this one.'
+                % (result['latest'] or 'this release', minimum.strip(),
+                   image['version'], minimum.strip()))
+            return result
+
+    result['comparison'] = compare_with_known(
+        image['version'], result['latest'], entry.get('known_versions') or [])
+    return result
+
+
+# --------------------------------------------------------------------------
+# download: resumable, never into the root filesystem
+# --------------------------------------------------------------------------
+
+class Download:
+    """A download to <name>.part that can continue, renamed when it is complete.
+
+    A lost connection at 90 % must not start again from zero. A server that ignores the Range header sends
+    the file from its beginning; then the part is replaced, not continued.
+    """
+
+    def __init__(self, env, url, destination, expected_size=None, opener=None,
+                 progress=None, logical_dir=None, limit=None):
+        self.env = env
+        self.url = url
+        self.destination = Path(destination)
+        self.partial = self.destination.with_name(self.destination.name + '.part')
+        self.expected_size = expected_size
+        self.opener = opener or urllib.request.urlopen
+        self.progress = progress or (lambda done, total, phase: None)
+        # The path as the mount table spells it, which differs from `destination`
+        # under --root. Only used to ask what filesystem this is.
+        self.logical_dir = logical_dir
+        # Where no size was published: the most that is worth reading.
+        self.limit = limit
+
+    def refuse_ram_disk(self):
+        """Never download an image into RAM: /tmp is a RAM disk on many boards."""
+        if not self.logical_dir:
+            return
+        entry = mount_entry(self.env, self.logical_dir)
+        if entry and entry[1] in ('tmpfs', 'ramfs'):
+            raise Failure('%s is %s (a RAM disk) -- refusing to download into memory'
+                          % (entry[0], entry[1]), kind='download_dir_is_ram')
+
+    def free_bytes(self):
+        try:
+            stat = os.statvfs(self.destination.parent)
+            return stat.f_bavail * stat.f_frsize
+        except OSError:
+            return None
+
+    def _check_space(self, need):
+        if not need:
+            return
+        free = self.free_bytes()
+        margin = self.env.number('WC_UPDATE_FREE_MARGIN_BYTES', 64 * 1024 * 1024)
+        if free is not None and free < need + margin:
+            raise Failure('not enough space in %s: %d bytes free, need %d'
+                          % (self.destination.parent, free, need + margin),
+                          kind='no_space')
+
+    def run(self):
+        self.refuse_ram_disk()
+        self.destination.parent.mkdir(parents=True, exist_ok=True)
+        have = self.partial.stat().st_size if self.partial.exists() else 0
+        if self.expected_size and have > self.expected_size:
+            # A partial longer than the whole file is not a partial. Start over
+            # rather than try to reason about what it is.
+            have = 0
+            self.partial.unlink()
+        if self.expected_size and have == self.expected_size:
+            os.replace(self.partial, self.destination)
+            self.progress(have, self.expected_size, 'complete')
+            return self.destination
+        self._check_space((self.expected_size or 0) - have)
+
+        try:
+            request = urllib.request.Request(self.url, headers={'User-Agent': USER_AGENT})
+            if have:
+                request.add_header('Range', 'bytes=%d-' % have)
+            response = self.opener(request, timeout=self.env.number('WC_UPDATE_HTTP_TIMEOUT', 30))
+        except (http.client.HTTPException, OSError, ValueError) as e:
+            if getattr(e, 'code', None) == 416:
+                self.partial.unlink(missing_ok=True)    # nothing there can follow what we have
+            raise Failure('download failed: ' + network_reason(e), kind='download_failed')
+
+        with response:
+            have, total = self._accept(response, have)
+            self._check_space((total or 0) - have)
+            try:
+                done = self._receive(response, have, total)
+            except OSError as e:
+                # The card, not the network: _receive turns the network's errors into a Failure.
+                self.partial.unlink(missing_ok=True)
+                if e.errno in (errno.ENOSPC, errno.EDQUOT):
+                    raise Failure('the data partition is full; free some space and the download '
+                                  'starts again by itself', kind='no_space')
+                raise
+
+        if self.expected_size and done != self.expected_size:
+            # The part stays: the next try goes on from it.
+            raise Failure('download is %d bytes, catalogue says %d'
+                          % (done, self.expected_size), kind='short_download')
+        os.replace(self.partial, self.destination)
+        self.progress(done, total, 'complete')
+        return self.destination
+
+    def _not_the_update(self, what):
+        return Failure('the network answered with %s instead of the update. If this network has a '
+                       'sign-in page, sign in first' % what, kind='not_the_update')
+
+    def _accept(self, response, have):
+        """(bytes to keep, total or None) for this reply, or a Failure that leaves the part alone.
+
+        Looked at before anything is written. A hotel network answers any address with
+        its sign-in page and status 200: kept as the start of the file, that page made
+        the next try continue behind it, to a file of the right length and useless.
+        """
+        status = getattr(response, 'status', None) or response.getcode()
+        length = response.headers.get('Content-Length')
+        length = int(length) if length and str(length).isdigit() else None
+        if (response.headers.get('Content-Type') or '').lower().startswith('text/html'):
+            raise self._not_the_update('a web page')
+        if have and status != 206:
+            # No ranged support, or the resource changed. Everything we have
+            # is suspect; the only safe move is to take the whole body.
+            have = 0
+        if have:
+            place = re.match(r'bytes (\d+)-\d+/(\d+|\*)$', response.headers.get('Content-Range') or '')
+            if not place or int(place.group(1)) != have or (
+                    self.expected_size and place.group(2) not in ('*', str(self.expected_size))):
+                self.partial.unlink()
+                raise Failure('the server did not continue where the download stopped; it starts again',
+                              kind='download_failed')
+        most = self.expected_size or self.limit
+        if length is not None and most and (
+                have + length > most or (self.expected_size and have + length < most)):
+            raise self._not_the_update('%d bytes where %d were expected' % (have + length, most)
+                                       if self.expected_size else 'a much larger file')
+        return have, self.expected_size or (have + length if length is not None else None)
+
+    def _receive(self, response, done, total):
+        most = self.expected_size or self.limit
+        with open(self.partial, 'ab' if done else 'wb') as f:
+            while True:
+                try:
+                    block = response.read(1024 * 256)
+                except (http.client.HTTPException, OSError) as e:
+                    raise Failure('the connection was lost after %d bytes: %s' % (done, network_reason(e)),
+                                  kind='download_failed')
+                if not block:
+                    break
+                if most and done + len(block) > most:
+                    # A reply of no stated length that does not end where the file does.
+                    self.partial.unlink()
+                    raise self._not_the_update('more than %d bytes' % most)
+                f.write(block)
+                done += len(block)
+                self.progress(done, total, 'receiving')
+            # The network is often faster than the card. After the last byte there are still seconds of
+            # writing, which would look like a standstill at 100 %.
+            self.progress(done, total, 'flushing')
+            f.flush()
+            os.fsync(f.fileno())
+        return done
+
+
+# --------------------------------------------------------------------------
+# verification
+# --------------------------------------------------------------------------
+
+def verify(env, artifact, expected_sha256, signature=None):
+    """The hash, then the signature. Both have to be right, and a missing one is a refusal.
+
+    A catalogue entry without a hash is a mistake in publishing; it must not turn into an image nobody
+    checked.
+
+    verify-artifact.sh checks the signature. It leaves out the certificate chain when the clock can't be
+    trusted, so don't add a check of the clock or the chain here: a sensor without a clock battery could
+    then not update.
+
+    Returns the verifier's OK line, which names the key that matched.
+    """
+    artifact = Path(artifact)
+    if not artifact.is_file():
+        raise Failure('no such artifact: ' + str(artifact), kind='artifact_unreadable')
+
+    if not expected_sha256:
+        raise Failure('no sha256 published for this artifact; refusing to verify by absence',
+                      kind='no_published_hash')
+    actual = sha256_file(artifact)
+    if actual.lower() != str(expected_sha256).strip().lower():
+        # Only this hash ties the version that was advertised to these bytes. A signed file that is another
+        # one fails here.
+        raise Failure('sha256 mismatch: got %s, expected %s' % (actual, expected_sha256),
+                      kind='hash_mismatch')
+
+    if signature is None:
+        signature = artifact.with_name(artifact.name + '.sig')
+    signature = Path(signature)
+    if not signature.is_file():
+        raise Failure('no signature beside the artifact: ' + str(signature),
+                      kind='signature_missing')
+
+    verifier = env.setting('WC_UPDATE_VERIFIER', '/usr/local/bin/verify-artifact.sh')
+    # With the published hash the verifier can tell "intact, but signed by a key we don't have" (8) from
+    # "damaged" (5). It comes over TLS from the catalogue, so it says more than a file that lies beside the
+    # download.
+    code, out, err = env.run(
+        [str(verifier), str(artifact), str(signature)],
+        timeout=verify_timeout_for(env, artifact),
+        extra_environment={'WC_EXPECTED_SHA256': str(expected_sha256).strip().lower()})
+    message = last_line(out) or last_line(err)
+    if code != 0:
+        kind = VERIFY_EXITS.get(code, 'signature_invalid')
+        # It had neither the hash nor the chain, so it can't tell damage from an unknown key. Then this says
+        # that it is not known.
+        if 'cannot be told apart' in (message or ''):
+            kind = 'signature_unevidenced'
+        prefix = {
+            'image_cannot_verify':
+                'this image cannot verify updates at all (no usable pinned key) -- '
+                'the image is broken, not the download',
+            'key_too_old':
+                "this sensor's image is too old to verify this release; downloading "
+                'again will not help, it needs a newer image or a hand-reflash',
+            'signature_unevidenced':
+                'the signature did not verify, but with no digest and no chain there is '
+                'nothing to say whether the file is damaged or merely signed by a key this '
+                'image does not trust',
+            'verify_timeout':
+                'the signature verifier did not finish in time, so this artifact is '
+                'unverified rather than bad -- a slow disk is not a signature problem',
+            'verifier_missing':
+                'the signature verifier is not installed on this unit',
+        }.get(kind, 'signature verification failed')
+        raise Failure('%s: %s' % (prefix, message or 'exit %d' % code), kind=kind)
+    return message or 'signature verified'
+
+
+# --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# keeping older versions out
+#
+# A signature says who made an image, not that it is the right one: an older image has a perfect signature
+# too. Only the version tells them apart.
+# --------------------------------------------------------------------------
+
+def install_floor(env):
+    """The highest version this sensor ever kept, or None. It does not depend on the time."""
+    record = load_json(env.state_dir / 'install-floor.json')
+    if isinstance(record, dict):
+        version = record.get('version')
+        if isinstance(version, str) and version.strip():
+            return version.strip()
+    return None
+
+
+def raise_install_floor(env, version):
+    """Record `version` as the floor. Never lowers it."""
+    if not version:
+        return install_floor(env)
+    current = install_floor(env)
+    if current and compare_versions(current, version) != 'update_available':
+        return current
+    env.state_dir.mkdir(parents=True, exist_ok=True)
+    atomic_json(env.state_dir / 'install-floor.json',
+                {'version': version, 'recorded_at_ms': int(time.time() * 1000)}, durable=True)
+    return version
+
+
+def downgrade_guard(env, installed, candidate, allow_downgrade=False, reinstall=False):
+    """(ok, reason, kind): may `candidate` replace `installed`?
+
+    already_installed: nothing would change.
+    downgrade: older than the running version.
+    below_install_floor: newer than the running version, but older than one this sensor already had. That
+    happens after somebody wrote an older card by hand.
+    """
+    if not installed or not candidate:
+        return True, None, None
+    if installed == candidate or compare_versions(installed, candidate) == 'up_to_date':
+        if not reinstall:
+            return (False, '%s is already installed; pass --reinstall to stage it again'
+                    % candidate, 'already_installed')
+        return True, None, None
+    if compare_versions(installed, candidate) == 'newer' and not allow_downgrade:
+        return (False, '%s is OLDER than the installed %s; refusing to roll back. A signed '
+                'older image verifies perfectly, so this is the only check that can catch '
+                'it. Pass --allow-downgrade if this is deliberate.' % (candidate, installed),
+                'downgrade')
+    floor = install_floor(env)
+    if floor and not allow_downgrade and compare_versions(floor, candidate) == 'newer':
+        return (False, '%s is below this unit\'s install floor of %s (the highest version it '
+                'has ever run); pass --allow-downgrade if this is deliberate'
+                % (candidate, floor), 'below_install_floor')
+    return True, None, None
+
+
+def filename_version(name):
+    """The version in a file's name, or None. It finds a catalogue entry that links the wrong file."""
+    stem = os.path.basename(str(name))
+    while True:
+        base, _dot, extension = stem.rpartition('.')
+        if not base or extension.lower() not in (
+                'xz', 'gz', 'zst', 'bz2', 'img', 'deb', 'bin', 'sig', 'p7', 'sha256'):
+            break
+        stem = base
+    for token in re.split(r'[-_]', stem):
+        stripped = token.lstrip('vV')
+        if numeric_parts(stripped) and '.' in stripped:
+            return stripped
+    return None
+
+
+def staged_version(env):
+    """(version or None, detail): what the image that was just written says about itself.
+
+    boot-info reads it. Nothing is mounted here, because writing to that half is refused while it is
+    mounted. Exit codes: 0 printed, 2 no version there, 1 could not mount; anything else is a boot-info too
+    old for the question. Not knowing is not a failure.
+    """
+    helper = env.setting('WC_UPDATE_BOOT_INFO', '/usr/local/sbin/boot-info')
+    code, out, err = env.run([helper, '--inactive-release'], timeout=120)
+    if code == 0:
+        found = parse_env_file(out).get('WC_VERSION')
+        if found:
+            return found, 'boot-info --inactive-release'
+        return None, 'the inactive set printed no WC_VERSION'
+    if code == 2:
+        return None, 'the inactive set carries no release marker'
+    if code == 1:
+        return None, 'boot-info could not mount the inactive set: %s' % (
+            last_line(err) or 'no reason given')
+    return None, 'boot-info does not support --inactive-release (exit %d)' % code
+
+
+# --------------------------------------------------------------------------
+# boot state
+# --------------------------------------------------------------------------
+
+def boot_info(env):
+    """{'active': 'A'|'B'|None, 'default': 'A'|'B'|None, 'trybooted': bool|None}.
+
+    From `boot-info --json`, or from its text in older versions. None means not known: a guess could make
+    `confirm` keep something nobody asked for.
+    """
+    helper = env.setting('WC_UPDATE_BOOT_INFO', '/usr/local/sbin/boot-info')
+    result = {'active': None, 'default': None, 'trybooted': None, 'source': None,
+              'ab': None, 'inactive_root': None, 'ab_reason': None, 'disk': None}
+
+    trial_flag_present = False
+    code, out, _ = env.run([helper, '--json'], timeout=30)
+    if code == 0 and out.strip():
+        try:
+            parsed = json.loads(out)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            result['active'] = _set_name(parsed.get('active_set'))
+            result['default'] = _set_name(parsed.get('default_set'))
+            result['source'] = 'json'
+            trial_flag_present = 'is_tryboot' in parsed
+            if isinstance(parsed.get('is_tryboot'), bool):
+                result['trybooted'] = parsed['is_tryboot']
+            # Both may be missing in an old boot-info. `ab` is its own answer to "is there a second half";
+            # without it partition_layout() works it out. `inactive_root` is where the new version is
+            # written to.
+            if isinstance(parsed.get('ab'), bool):
+                result['ab'] = parsed['ab']
+            device = parsed.get('inactive_root')
+            if isinstance(device, str) and device.startswith('/dev/'):
+                result['inactive_root'] = device
+            # boot-info writes every key, with null for "not known". A missing key means an older boot-info.
+            for key in ('ab_reason', 'disk'):
+                value = parsed.get(key)
+                if isinstance(value, str) and value.strip():
+                    result[key] = value.strip()
+
+    if result['active'] is None:
+        code, out, _ = env.run([helper], timeout=60)
+        if code == 0 and out:
+            for line in out.splitlines():
+                line = line.strip()
+                if 'Currently on partition set' in line:
+                    result['active'] = _set_name(line.rsplit(':', 1)[-1])
+                elif 'Default boot set' in line:
+                    result['default'] = _set_name(line.rsplit(':', 1)[-1])
+            if result['active'] is not None:
+                result['source'] = 'text'
+
+    if not trial_flag_present and result['active'] and result['default']:
+        result['trybooted'] = result['active'] != result['default']
+    return result
+
+
+# Nothing can be prepared or tried while another trial is undecided, so say that before anything is
+# uploaded. A trial that was committed earlier in this start (active == default) is over, although the Pi's
+# one-time flag is still set.
+TRIAL_IN_PROGRESS = ('an update is being tried on this sensor (running set %s, committed set %s). '
+                     'Wait for it to finish, or restart the sensor to go back to the committed version, '
+                     'then try again')
+RESTART_REQUIRED = 'Restart the sensor once to finish the last update, then try again'
+
+
+def trial_blocker(boot):
+    """(reason_kind, reason) while an uncommitted trial is running, else None."""
+    if boot.get('active') and boot.get('default') and boot['active'] != boot['default']:
+        return 'trial_in_progress', TRIAL_IN_PROGRESS % (boot['active'], boot['default'])
+    return None
+
+
+def helper_refusal(boot, text):
+    """wc-ab's refusal to stage or try beside a trial, as (reason_kind, reason); None otherwise."""
+    if 'finish or revert the current trial' in text or 'a trial is already active' in text:
+        return trial_blocker(boot) or ('restart_required', '%s [%s]' % (RESTART_REQUIRED, text))
+    return None
+
+
+def helper_kind(text):
+    """What wc-ab refused, where the owner can do something about it; None otherwise."""
+    return next((kind for words, kind in (
+        ('MB free and preparing', 'no_space'), (os.strerror(errno.ENOSPC), 'no_space'),
+        (os.strerror(errno.EROFS), 'data_read_only'),
+        ('; stop that job first', 'jobs_running'),      # wc_resources: a capture, a test, a server
+        # wc_ab.trial(): what is in the other partition set is not what was prepared.
+        ('staged boot files changed', 'staged_changed'), ('staged root metadata changed', 'staged_changed'),
+        ('staged update does not match', 'staged_changed'),
+        ('update held: ', 'held')) if words in text), None)   # wc_userlayer: the owner has to choose
+
+
+def _set_name(value):
+    """'A'/'B' out of 'A', ' B ', 'A (default without autoboot.txt)'. Anything else is None."""
+    token = str(value or '').strip().split()
+    if not token:
+        return None
+    token = token[0].strip().upper()
+    return token if token in ('A', 'B') else None
+
+
+# --------------------------------------------------------------------------
+# safety checks (before an install) and health checks (before a commit)
+# --------------------------------------------------------------------------
+
+CAPTURE_PROCESSES = ('tcpdump', 'dumpcap', 'tshark', 'airodump-ng', 'rpcapd', 'horst')
+
+
+def running_capture(env):
+    """Names of running capture and scan programs, and of listening interfaces that are up."""
+    found = []
+    proc = env.path('proc')
+    try:
+        entries = sorted(p for p in proc.iterdir() if p.name.isdigit())
+    except OSError:
+        entries = []
+    for entry in entries:
+        comm = (read_text(entry / 'comm') or '').strip()
+        words = read_cmdline(entry / 'cmdline')
+        # comm is truncated to 15 characters by the kernel, so argv[0] is the
+        # better name where there is one; comm is the fallback for a kernel thread.
+        base = os.path.basename(words[0]) if words else comm
+        if base in CAPTURE_PROCESSES or comm in CAPTURE_PROCESSES:
+            found.append('%s (pid %s)' % (base or comm, entry.name))
+            continue
+        # A scan is short, but a restart in the middle of it can leave the radio stuck.
+        if len(words) >= 2 and base == 'iw' and 'scan' in words:
+            found.append('iw scan (pid %s)' % entry.name)
+
+    for iface in sorted(env.path('sys/class/net').glob('*')):
+        if not (iface / 'phy80211').exists():
+            continue
+        # 802.11 with radiotap: a listening interface.
+        if (read_text(iface / 'type') or '').strip() != '803':
+            continue
+        if (read_text(iface / 'operstate') or '').strip() in ('down', 'notpresent'):
+            continue
+        found.append('monitor interface %s is up' % iface.name)
+    return found
+
+
+# /proc/net/tcp writes addresses as little-endian hexadecimal words: 127.0.0.1 is 0100007F. A connection of
+# the sensor to itself is not an app.
+LOOPBACK_HEX = ('0100007F', '00000000000000000000000001000000')
+
+
+def _proc_net_tcp_established(env, ports):
+    """Who has an established connection to one of `ports`, without the sensor itself.
+
+    From /proc/net/tcp and tcp6: column 3 is the local address, 4 the remote one, 5 the state (01 is
+    established).
+    """
+    peers = []
+    for name in ('proc/net/tcp', 'proc/net/tcp6'):
+        text = read_text(env.path(name))
+        if not text:
+            continue
+        for line in text.splitlines()[1:]:
+            fields = line.split()
+            if len(fields) < 4 or fields[3] != '01':
+                continue
+            local, remote = fields[1], fields[2]
+            try:
+                local_port = int(local.rsplit(':', 1)[-1], 16)
+            except ValueError:
+                continue
+            if local_port not in ports:
+                continue
+            remote_host = remote.rsplit(':', 1)[0].upper()
+            if remote_host in LOOPBACK_HEX:
+                continue
+            peers.append('%s:%d' % (remote_host, local_port))
+    return peers
+
+
+def app_sessions(env):
+    """Apps that are connected. SSH does not count: the app starts the install over SSH."""
+    raw = str(env.setting('WC_UPDATE_SESSION_PORTS', '31415'))
+    ports = set()
+    for token in raw.replace(',', ' ').split():
+        if token.isdigit():
+            ports.add(int(token))
+    return _proc_net_tcp_established(env, ports) if ports else []
+
+
+def power_state(env):
+    """(ok, description) from /sys/class/power_supply.
+
+    A board that reports no supply at all passes: most boards with a plug report none.
+    WC_UPDATE_REQUIRE_POWER=on turns that into a refusal.
+    """
+    # The Cubie boards take power on a port that tells Linux nothing. wc-power-profile works out the source,
+    # and its answer counts. A phone can't feed the board while an image is written.
+    profile = read_text(env.path('run/wc-power/profile.json'))
+    if profile:
+        try:
+            state = json.loads(profile)
+        except ValueError:
+            state = {}
+        reason = str(state.get('reason') or '')
+        # A phone's owner can choose full speed in the app: `full`, still on the phone's power.
+        if state.get('profile') == 'full' and state.get('updates_allowed') is not False:
+            return True, 'external power present (%s)' % reason
+        # The Pi 4 is limited on a phone but still takes updates from one.
+        if state.get('updates_allowed') is True:
+            return True, 'this board accepts updates on USB power (%s)' % reason
+        if state.get('profile') == 'phone' and 'previous boot lost power' in reason:
+            # Also after a trial that crashed or that the watchdog ended. The marker behind
+            # it lasts for one start, and nothing told the owner to make that start.
+            return False, 'the last start of this sensor ended in a power loss or a crash; restart the sensor once ' \
+                          'with its normal power supply, then prepare the update again (%s)' % reason
+        if state.get('profile') in ('phone', 'full'):
+            return False, 'on a USB host\'s power, which cannot be trusted through an update (%s)' % reason
+    base = env.path('sys/class/power_supply')
+    supplies = sorted(p for p in base.glob('*')) if base.exists() else []
+    mains, battery = [], []
+    for supply in supplies:
+        # A supply for attached devices, not for this board: a USB-C port that only gives
+        # power (both on the Dragon Q8B, offline while nothing is plugged in), a mouse's battery.
+        if (read_text(supply / 'scope') or '').strip().lower() == 'device':
+            continue
+        kind = (read_text(supply / 'type') or '').strip()
+        online = (read_text(supply / 'online') or '').strip()
+        capacity = (read_text(supply / 'capacity') or '').strip()
+        if kind.lower() in ('mains', 'usb', 'usb_pd', 'usb_type_c') or online:
+            mains.append((supply.name, online))
+        if kind.lower() == 'battery' or capacity:
+            battery.append((supply.name, capacity))
+
+    if any(online == '1' for _, online in mains):
+        return True, 'external power present (%s)' % ', '.join(n for n, _ in mains)
+    # Pro exposes external power on active-low carrier GPIOs, not a Linux
+    # mains power_supply. Match both carrier and controller before touching
+    # pins: these offsets have different meanings on other boards/CM5.
+    # Wiring: WLAN-Pi/wlanpi-common, opt/wlanpi-common/wlanpi-power.sh.
+    carrier = (read_text(env.path('proc/device-tree/wc,carrier')) or '').rstrip('\0\n')
+    controller = (read_text(env.path('sys/class/gpio/chip0/label')) or '').strip()
+    if carrier == 'wlanpi-pro' and controller == 'pinctrl-bcm2711':
+        code, values, _ = env.run(
+            ['/usr/bin/gpioget', '--numeric', '--bias=pull-up',
+             '--chip', 'gpiochip0', '9', '7'], timeout=5)
+        levels = values.split()
+        if code == 0 and len(levels) == 2 and all(v in ('0', '1') for v in levels):
+            if levels[0] == '0':
+                return True, 'external power present (Pro PoE GPIO9)'
+            if levels[1] == '0':
+                return True, 'external power present (Pro USB GPIO7)'
+        # Missing tools, GPIO ownership conflicts and invalid reads provide no
+        # external-power evidence. Preserve the ordinary battery safety gate.
+    floor = env.number('WC_UPDATE_MIN_BATTERY_PERCENT', 40)
+    for name, capacity in battery:
+        if capacity.isdigit() and int(capacity) >= floor:
+            return True, 'battery %s at %s%% (floor %d%%)' % (name, capacity, floor)
+    if battery:
+        levels = ', '.join('%s=%s' % (n, c or '?') for n, c in battery)
+        return False, 'on battery below %d%% (%s) and no external power' % (floor, levels)
+    if mains:
+        return False, 'power supply present but not online (%s)' % ', '.join(n for n, _ in mains)
+    if env.flag('WC_UPDATE_REQUIRE_POWER', False):
+        return False, 'no power supply reported and WC_UPDATE_REQUIRE_POWER is set'
+    return True, 'no power supply reported'
+
+
+def safety_checks(env, staged):
+    """[(name, ok, detail)]: every check, always, so the owner sees all reasons at once."""
+    results = []
+
+    captures = running_capture(env)
+    results.append(('no capture or scan running', not captures,
+                    '; '.join(captures) if captures else 'no capture process, no monitor interface up'))
+
+    sessions = app_sessions(env)
+    if sessions and env.flag('WC_UPDATE_RESUMED_INSTALL', False):
+        # The hand-back's restage finishing an install the owner already started;
+        # the app reconnecting after the first restart is expected, not a reason
+        # to stop between the two restarts it was told about.
+        results.append(('no app session attached', True,
+                        'resuming the install the owner started; ' + '; '.join(sessions)))
+    else:
+        results.append(('no app session attached', not sessions,
+                        '; '.join(sessions) if sessions else 'no established app connection'))
+
+    ok, detail = power_state(env)
+    results.append(('power', ok, detail))
+
+    if not staged:
+        results.append(('staged image', False, 'nothing staged'))
+        return results
+
+    artifact = Path(staged.get('artifact', ''))
+    want = staged.get('sha256')
+    if not artifact.is_file():
+        results.append(('staged artifact present', False, 'missing: %s' % artifact))
+        return results
+    if not want:
+        results.append(('staged sha256 recorded', False, 'no sha256 recorded for %s' % artifact))
+        return results
+    actual = sha256_file(artifact)
+    unchanged = actual.lower() == str(want).lower()
+    results.append(('staged sha256 unchanged', unchanged,
+                    'on disk %s, verified %s' % (actual, want)))
+    if unchanged:
+        # Once more, because it costs little and because a key may have been withdrawn since.
+        try:
+            results.append(('staged signature still verifies', True,
+                            verify(env, artifact, want, staged.get('signature'))))
+        except Failure as e:
+            results.append(('staged signature still verifies', False, str(e)))
+    return results
+
+
+def usb_identity(folder):
+    """'vvvv:pppp' of the USB device in this sysfs folder, or None."""
+    vendor, product = (read_text(folder / name) for name in ('idVendor', 'idProduct'))
+    return '%s:%s' % (vendor.strip(), product.strip()) if vendor and product else None
+
+
+def radio_inventory(env):
+    """Sorted [driver, USB id or ''], one per physical wiphy.
+
+    Monitor VIFs share phy80211 with their parent radio. Resolve that link only
+    to group interfaces within this boot; names and phy numbers are deliberately
+    not persisted because either can change during an image update.
+    """
+    radios = {}
+    for iface in sorted(env.path('sys/class/net').glob('*')):
+        phy = iface / 'phy80211'
+        if not phy.exists():
+            continue
+        try:
+            identity = phy.resolve(strict=True)
+        except OSError:
+            identity = phy
+        try:
+            driver = os.path.basename(os.readlink(str(iface / 'device' / 'driver')))
+        except OSError:
+            driver = 'unknown'
+        drivers, usb = radios.setdefault(identity, (set(), set()))
+        drivers.add(driver)
+        # A USB radio's device is one interface of the adapter; the adapter is its parent.
+        card = usb_identity((iface / 'device').resolve().parent)
+        if card:
+            usb.add(card)
+    found = []
+    for observed, usb in radios.values():
+        known = observed - {'unknown'}
+        found.append([next(iter(known)) if len(known) == 1 else 'unknown', min(usb) if usb else ''])
+    return sorted(found)
+
+
+def radio_fingerprint(env):
+    """One driver per physical wiphy, retaining same-driver card multiplicity."""
+    return [driver for driver, _ in radio_inventory(env)]
+
+
+# Built in, but wired as USB, and the kernel does not say so: the Wi-Fi chip of the Cubie boards. An adapter
+# with the same number counts as built in too, which is the strict side.
+BUILT_IN_USB = ('a69c:8d81',)
+
+
+def baseline_at_install(env, baseline):
+    """(baseline, notes) for the trial, brought up to date just before the restart.
+
+    Days may have passed since the update was prepared. An adapter that was unplugged is dropped here, on
+    the version that is known to work, and never after the restart: a new version with broken USB looks
+    exactly the same.
+
+    Only an adapter that left the USB bus is dropped. One that is plugged in but not working, or a missing
+    built-in card, is still expected. A radio added since then is expected too.
+    """
+    staged_usb = (baseline or {}).get('radio_usb')
+    if (not isinstance(staged_usb, list)
+            or baseline.get('radio_fingerprint_kind') != 'physical-wiphy-v1'):
+        return baseline, []
+    attached = [card for card in map(usb_identity, env.path('sys/bus/usb/devices').glob('*')) if card]
+    if not attached:
+        # Root hubs are always listed, so this is a bus we cannot read, not an empty one.
+        return baseline, []
+    now = radio_inventory(env)
+    expected, notes, missing = list(now), [], []
+    for radio in map(list, staged_usb):
+        if radio in now:
+            now.remove(radio)
+        else:
+            missing.append(radio)
+    notes += ['%s was connected after staging; expecting it after the restart' % driver
+              for driver, _ in now]
+    for driver, card in missing:
+        # Adapters of this model on the bus beyond those already working: plugged in, not working.
+        spare = attached.count(card) - sum(1 for _, other in expected if other == card) if card else 1
+        if card in BUILT_IN_USB:
+            spare = 1
+        if spare > 0:
+            expected.append([driver, card])
+        else:
+            notes.append('%s (%s) was unplugged after staging; not expecting it after the restart'
+                         % (driver, card))
+    expected.sort()
+    return dict(baseline, radios=[driver for driver, _ in expected], radio_usb=expected), notes
+
+
+def board_identified(env):
+    """Whether wc-go-device-info wrote a model. Non-Go boards never do; see health_checks."""
+    return bool((read_text(env.path('home/.device-info/model')) or '').strip())
+
+
+def core_responding(env):
+    """wlanpi-core answers HTTP on port 31415. A connection alone proves nothing: systemd accepts it before the
+    program runs.
+    """
+    host = env.setting('WC_UPDATE_CORE_HOST', '127.0.0.1')
+    port = env.number('WC_UPDATE_CORE_PORT', 31415)
+    # '/' returns 500 on wlanpi-core by design; the API answers 401 without a
+    # token, which proves routing and auth are both up. See the 5xx note below.
+    path = env.setting('WC_UPDATE_CORE_PATH', '/api/v1/system/device/model')
+    timeout = env.number('WC_UPDATE_CORE_TIMEOUT', 10)
+    deadline = time.monotonic() + env.number('WC_UPDATE_CORE_WAIT', 60)
+    last = 'never attempted'
+    while True:
+        try:
+            with socket.create_connection((host, port), timeout=timeout) as s:
+                s.sendall(('GET %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n'
+                           % (path, host)).encode())
+                s.settimeout(timeout)
+                head = s.recv(64).decode('latin-1', errors='replace')
+            if head.startswith('HTTP/1.'):
+                status = head.strip().splitlines()[0]
+                # A 5xx proves only that something listens, and this check decides about keeping an image.
+                # 4xx is fine: wlanpi-core answers 401 without a token, so its routes and its sign-in work.
+                code = 0
+                try:
+                    code = int(status.split()[1])
+                except (IndexError, ValueError):
+                    pass
+                if 500 <= code < 600:
+                    last = 'responding but unhealthy: %s' % status
+                else:
+                    return True, status
+            else:
+                last = 'connected but no HTTP status line (got %r)' % head[:32]
+        except OSError as e:
+            last = str(e)
+        if time.monotonic() >= deadline:
+            return False, '%s:%d %s' % (host, port, last)
+        time.sleep(2)
+
+
+def failed_units(env):
+    """Sorted names of the units systemd reports failed, or None when it cannot answer."""
+    systemctl = env.setting('WC_UPDATE_SYSTEMCTL', '/usr/bin/systemctl')
+    code, out, _ = env.run([systemctl, '--failed', '--plain', '--no-legend', '--no-pager', '--full'], timeout=30)
+    if code != 0:
+        return None
+    return sorted(line.split()[0] for line in out.splitlines() if line.strip())
+
+
+FAILED_UNITS_CHECK = 'no new failed units'
+
+
+def health_checks(env, baseline):
+    """[(name, ok, detail)] of a new version on trial.
+
+    Everything is compared with how this sensor was before, not with a list for each board.
+    """
+    baseline = baseline or {}
+    results = []
+
+    ok, detail = core_responding(env)
+    results.append(('wlanpi-core responding', ok, detail))
+
+    # Records of old versions may count interfaces instead of cards. They are kept as they are: guessing
+    # could hide a missing card.
+    before = sorted(baseline.get('radios') or [])
+    fingerprint_kind = baseline.get('radio_fingerprint_kind')
+    known_kind = fingerprint_kind in (None, 'physical-wiphy-v1')
+    now = radio_fingerprint(env) if known_kind else []
+    if not known_kind:
+        results.append(('radio baseline format', False,
+                        'unsupported fingerprint kind: %s' % fingerprint_kind))
+    if before:
+        # An adapter that is slow to load its firmware is not a missing one, and a
+        # missing one sends the whole update back.
+        deadline = time.monotonic() + env.number('WC_UPDATE_RADIO_WAIT', 60)
+        while True:
+            missing = list(before)
+            for driver in now:
+                if driver in missing:
+                    missing.remove(driver)
+            if not missing or not known_kind or time.monotonic() >= deadline:
+                break
+            time.sleep(2)
+            now = radio_fingerprint(env)
+        results.append(('radios present', not missing,
+                        'before %s, now %s' % (before or '[]', now or '[]')))
+    else:
+        results.append(('radios present', True,
+                        'no baseline recorded; now %s' % (now or '[]')))
+
+    if baseline.get('board_identified'):
+        results.append(('board identified', board_identified(env),
+                        'wc-go-device-info model file'))
+    else:
+        results.append(('board identified', True,
+                        'no model file before the update either; not a Go'))
+    # A selected local panel must recover its console before promotion. Older
+    # compatible images without this runtime intentionally recover headlessly.
+    if env.path('usr/local/lib/wc-unified/wc_display.py').is_file():
+        try:
+            prefs=load_json(env.path('data/settings/display.json')) or {}
+            if prefs.get('enabled') and env.path('run/wlan-commander/display-restored').exists():
+                # This boot put the owner's panel back into a boot tree its stager
+                # left without it; the firmware loads it after the post-commit restart.
+                results.append(('local touch console ready', True, 'owner panel restored into the boot tree; shown after one restart'))
+            elif prefs.get('enabled') and (read_text(env.path('run/wc-board/board')) or '').strip()=='raspberry-pi-5':
+                deadline=time.monotonic()+min(150,max(0,env.number('WC_UPDATE_PANEL_HEALTH_WAIT',90)))
+                while True:
+                    state=load_json(env.path('run/wc-display/state.json')) or {}
+                    marker=(read_text(env.path('run/wc-kiosk/ready')) or '').strip()
+                    boot_id=(read_text(env.path('proc/sys/kernel/random/boot_id')) or '').strip()
+                    ready=bool(state.get('ready') and marker and marker==boot_id and state.get('orientation')==prefs.get('orientation'))
+                    if ready or time.monotonic()>=deadline:break
+                    time.sleep(2)
+                results.append(('local touch console ready',ready,'Selected panel and local console '+('ready' if ready else 'unavailable; preserve previous boot set')))
+        except (OSError,ValueError,TypeError):
+            results.append(('local touch console ready',False,'Invalid local display state; preserve previous boot set'))
+    # A unit that fails now and did not before is a fault of the new version. Without a list from before,
+    # only Commander's own units count.
+    now = failed_units(env)
+    before = baseline.get('failed_units')
+    if now is None:
+        results.append((FAILED_UNITS_CHECK, False, 'systemd did not report its failed units'))
+    else:
+        new = [u for u in now if u not in before] if isinstance(before, list) else [u for u in now if u.startswith('wc-')]
+        scope = 'against the stage-time baseline' if isinstance(before, list) else "Commander's units (no baseline recorded)"
+        results.append((FAILED_UNITS_CHECK, not new, ('failed now: ' + ', '.join(new)) if new else 'none ' + scope))
+    results.extend(user_layer_checks(env))
+    results.extend(tailscale_checks(env, baseline.get('tailscale')))
+    return results
+
+
+USER_LAYER_PREFIX = 'user layer: '
+TAILSCALE_PREFIX = 'tailscale: '
+
+
+def owner_words(name, detail, lost_radios=()):
+    """One failed health check, as its owner would say it. The console shows this verbatim."""
+    if name.startswith(USER_LAYER_PREFIX):
+        return 'your own software did not come back as it was (%s)' % detail
+    if name.startswith(TAILSCALE_PREFIX):
+        return 'Tailscale did not reconnect (%s)' % detail
+    if name == FAILED_UNITS_CHECK:
+        return 'a service does not start (%s)' % detail.replace('failed now: ', '')
+    if name == 'radios present':
+        return ('a Wi-Fi adapter is missing (%s). If you unplugged it, prepare the update again'
+                % (', '.join(lost_radios) or detail))
+    return {'wlanpi-core responding': "the sensor's own service does not answer",
+            'board identified': 'the board was not recognised',
+            'local touch console ready': 'the touchscreen does not start'}.get(name, name)
+
+
+def tailscale_baseline(env):
+    """Before the update: Tailscale's sign-in, or None when it is not used or gives no answer."""
+    helper = env.setting('WC_UPDATE_TAILSCALE', '/usr/local/sbin/wc-tailscale')
+    code, out, _ = env.run([helper, 'baseline'], timeout=env.number('WC_UPDATE_TAILSCALE_BASELINE_TIMEOUT', 30))
+    if code != 0:
+        return None
+    try:
+        value = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+    if not isinstance(value, dict) or not isinstance(value.get('control_url'), (str, type(None))):
+        return None
+    return {'enrolled': value.get('enrolled') is True, 'control_url': value.get('control_url'),
+            'state': value.get('state') if isinstance(value.get('state'), str) else None}
+
+
+def tailscale_checks(env, before):
+    """After the update: still signed in to the same control server?
+
+    The owner may reach this sensor only through Tailscale, so losing it is a failed update. No answer is a
+    failure too.
+    """
+    if not isinstance(before, dict) or not before.get('enrolled') or not before.get('control_url'):
+        return []
+    helper = env.setting('WC_UPDATE_TAILSCALE', '/usr/local/sbin/wc-tailscale')
+    wait = env.number('WC_UPDATE_TAILSCALE_WAIT', 90)
+    code, out, err = env.run([helper, 'health', '--control-url', before['control_url'], '--wait', str(wait)],
+                             timeout=wait + 60)
+    results = []
+    for line in out.splitlines():
+        parts = line.split('\t')
+        if len(parts) == 3:
+            results.append((TAILSCALE_PREFIX + parts[0], parts[1] == 'ok', parts[2]))
+    if not results or (code != 0 and all(ok for _, ok, _ in results)):
+        results.append((TAILSCALE_PREFIX + 'still enrolled', False,
+                        'wc-tailscale health failed (exit %d): %s; it was enrolled with %s before the update'
+                        % (code, last_line(err) or 'no output', before['control_url'])))
+    return results
+
+
+def user_layer_prepare(env, pending):
+    """Before the checks: a trial prepared by an updater that carried nothing (wc_handback)."""
+    helper = env.setting('WC_UPDATE_USERLAYER', '/usr/local/sbin/wc-userlayer')
+    pending = pending or {}
+    if not (pending.get('artifact') and pending.get('sha256') and pending.get('version')):
+        return {}
+    argv = [helper, 'prepare', '--artifact', pending['artifact'], '--sha256', pending['sha256'],
+            '--version', pending['version']]
+    if pending.get('signature'):
+        argv += ['--signature', pending['signature']]
+    code, out, err = env.run(argv, timeout=env.number('WC_UPDATE_USERLAYER_PREPARE_TIMEOUT', 1200))
+    if code == 127 and err.startswith('not found'):
+        return {}
+    try:
+        return json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {'state': 'failed', 'message': 'wc-userlayer prepare failed (exit %d): %s'
+                % (code, last_line(err) or 'no output')}
+
+
+def user_layer_checks(env):
+    """The owner's packages, data and services on the trial. No answer is a failure."""
+    helper = env.setting('WC_UPDATE_USERLAYER', '/usr/local/sbin/wc-userlayer')
+    code, out, err = env.run([helper, 'verify'], timeout=env.number('WC_UPDATE_USERLAYER_TIMEOUT', 180))
+    if code == 127 and err.startswith('not found'):
+        return []
+    results = []
+    for line in out.splitlines():
+        parts = line.split('\t')
+        if len(parts) == 3:
+            results.append((USER_LAYER_PREFIX + parts[0], parts[1] == 'ok', parts[2]))
+    if code != 0 and all(ok for _, ok, _ in results):
+        results.append((USER_LAYER_PREFIX + 'verification', False,
+                        'wc-userlayer verify failed (exit %d): %s' % (code, last_line(err) or 'no output')))
+    return results
+
+
+# --------------------------------------------------------------------------
+# the orchestrator
+# --------------------------------------------------------------------------
+
+class Updater:
+    def __init__(self, env, log=None):
+        self.env = env
+        self.log = log or (lambda message: print('wc-update: ' + message, flush=True))
+        # (address, sha256) -> how often the whole file came and was not that one.
+        self.mismatches = {}
+
+    # -- persistent records ------------------------------------------------
+    @property
+    def staged_file(self):
+        return self.env.state_dir / 'staged.json'
+
+    @property
+    def pending_file(self):
+        return self.env.state_dir / 'pending-tryboot.json'
+
+    @property
+    def downloaded_file(self):
+        return self.env.state_dir / 'downloaded.json'
+
+    @property
+    def returned_file(self):
+        return self.env.state_dir / 'last-update.json'
+
+    def staged(self):
+        return load_json(self.staged_file)
+
+    def guarded(self, work):
+        """Run a stage or an install alone, with a reason instead of a traceback.
+
+        A full or read-only card raises from any of a dozen places in them, and the
+        state then read 'staging' for three hours.
+        """
+        try:
+            with self.only_one('update'):
+                return work()
+        except Failure as e:
+            if e.kind != 'busy':
+                raise
+            # Not written: the state belongs to the one that is running.
+            self.log(str(e))
+            return dict(self.status(), state='failed', reason=str(e), reason_kind=e.kind)
+        except OSError as e:
+            self.log(str(e))
+            kind = {errno.ENOSPC: 'no_space', errno.EDQUOT: 'no_space', errno.EROFS: 'data_read_only'}.get(
+                e.errno, 'io_error')
+            text = {'no_space': 'the data partition is full; free some space and try again',
+                    'data_read_only': 'the data partition cannot be written; restart the sensor and try again'}
+            return self.write_state('failed', reason='%s [%s]' % (text[kind], e) if kind in text else str(e),
+                                    reason_kind=kind)
+
+    @contextmanager
+    def only_one(self, work):
+        """Refuse a second download, stage or install while one runs.
+
+        The service, a phone and a shell can each start one. The kernel drops the lock when its holder dies.
+        """
+        path = self.env.runtime_state.with_name('update-%s.lock' % work)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Failure('another %s is running on this sensor; wait for it to finish' % work, kind='busy')
+            yield
+
+    def running(self, work):
+        """Whether a program holds this step now: only_one's lock, which goes with its holder."""
+        try:
+            with open(self.env.runtime_state.with_name('update-%s.lock' % work)) as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            pass
+        return False
+
+    def write_state(self, state, **fields):
+        """The only place that writes update.json, so it is complete and valid in every state."""
+        assert state in STATES, 'unknown state: ' + state
+        document = {
+            'schema': SCHEMA,
+            'state': state,
+            'updated_at_ms': int(time.time() * 1000),
+            # The same moment on a clock that nobody sets: see holds().
+            'updated_uptime_ms': int(time.monotonic() * 1000),
+            'product': None,
+            'installed': None,
+            'latest': None,
+            'comparison': 'unknown',
+            'tier': None,
+            'artifact': None,
+            'progress': None,
+            'reason': None,
+            # A fixed word beside the sentence. Programs use this one; the wording of `reason` may change.
+            'reason_kind': None,
+            'line': update_line(self.env),
+            'auto_download': self.env.flag('WC_UPDATE_AUTO_DOWNLOAD', True),
+            'notes_url': None,
+            'catalogue_checked_at': None,
+            # supported, requires_reflash or unknown. Without a second half, packages still work, so "no
+            # updates" would be wrong.
+            'image_updates': 'unknown',
+            'layout': None,
+            # The verifier's own words: they name the key that matched, which matters while keys are
+            # changed.
+            'verify_note': None,
+        }
+        image = installed_image(self.env)
+        document['product'] = image['product'] or None
+        document['installed'] = image['version']
+        # `origin` says who wrote the state: 'install' (stage, install, confirm and
+        # what they leave behind) or 'check' (the catalogue check and download).
+        # `catalogue` is the last check's own result, carried across every write.
+        document['origin'] = 'install'
+        previous = load_json(self.env.runtime_state)
+        document['catalogue'] = previous.get('catalogue') if isinstance(previous, dict) else None
+        # Optional keys: present only where they mean something, so a reader can
+        # tell "no checks were run" from "the checks all passed".
+        allowed = set(document) | {'checks', 'boot', 'staged_version'}
+        unknown = set(fields) - allowed
+        assert not unknown, 'write_state got unknown field(s): %s' % sorted(unknown)
+        document.update(fields)
+        # A failure without a `reason_kind` would leave the apps guessing from the text, so it is not
+        # allowed.
+        assert document['state'] not in ('failed', 'downgrade_refused', 'reflash_required',
+                                         'prerequisite_required') or document['reason_kind'], \
+            'state %s was written with no reason_kind' % document['state']
+        # The hand-back's own progress (wc_handback, schema 1), so the update
+        # screen can show "restart 1 of 2" instead of reading it as a rollback.
+        keeping = load_json(self.env.state_dir / 'keeping-apps.json')
+        if isinstance(keeping, dict):
+            document['keeping_apps'] = keeping
+        # An update that did not stay, until the next one is prepared or kept: this
+        # state is replaced by the next check, which would leave nobody told.
+        returned = load_json(self.returned_file)
+        if isinstance(returned, dict):
+            document['last_update'] = returned
+        atomic_json(self.env.runtime_state, document)
+        return document
+
+    def holds(self, current, state):
+        """Whether the install transaction in `current` keeps its state over this check result."""
+        if not isinstance(current, dict) or current.get('schema') != SCHEMA or current.get('origin') == 'check':
+            return False
+        if current.get('origin') is None and current.get('state') not in TRANSACTION_RUNNING + ('ready', 'committed'):
+            return False                      # written before `origin` existed: only unambiguous states
+        # Not the wall clock: a board without a battery starts months back and jumps
+        # when it finds the time, and a running install then looked long dead. This
+        # file is in RAM, so the uptime in it is always from this start.
+        age = time.monotonic() * 1000 - (current.get('updated_uptime_ms') or 0)
+        if current.get('state') in ('verifying', 'staging') and not self.running('update'):
+            return False                      # killed: it kept every later try waiting for three hours
+        if current.get('state') in TRANSACTION_RUNNING:
+            return age < TRANSACTION_HOLD_MS
+        return current.get('state') in TRANSACTION_SETTLED and state == 'failed'
+
+    def report_check(self, state, **fields):
+        """The single writer for the catalogue check and the download it drives."""
+        catalogue = {'ok': state != 'failed', 'state': state, 'reason': fields.get('reason'),
+                     'reason_kind': fields.get('reason_kind'), 'latest': fields.get('latest'),
+                     'checked_at_ms': int(time.time() * 1000)}
+        current = load_json(self.env.runtime_state)
+        if self.holds(current, state):
+            # Only `catalogue` changes; updated_at_ms stays the transaction's own.
+            document = dict(current, catalogue=catalogue)
+            atomic_json(self.env.runtime_state, document)
+            return document
+        return self.write_state(state, origin='check', catalogue=catalogue, **fields)
+
+    def status(self):
+        """update.json, or a first one if there is none yet: the web page and the apps read it early."""
+        current = load_json(self.env.runtime_state)
+        if isinstance(current, dict) and current.get('schema') == SCHEMA:
+            return current
+        staged = self.staged()
+        if staged:
+            return self.write_state('ready', tier=staged.get('tier'),
+                                    artifact=staged.get('artifact'),
+                                    latest=staged.get('version'),
+                                    staged_version=staged.get('version'))
+        return self.report_check('idle', reason='no check has run yet')
+
+    # -- commands ----------------------------------------------------------
+    def cmd_check(self, source=None):
+        try:
+            result = check(self.env, source=source)
+        except Failure as e:
+            self.log(str(e))
+            return self.report_check('failed', reason=str(e), reason_kind=e.kind)
+        # The installed version is newer than the published one. Nothing to do and nothing refused, so this
+        # is not an error.
+        state = {'up_to_date': 'up_to_date', 'newer': 'up_to_date',
+                 'update_available': 'update_available'}.get(result['comparison'], 'idle')
+        reason, kind = result['reason'], None
+        if result['comparison'] == 'newer':
+            reason = ('this sensor runs %s; the newest published version is %s'
+                      % (result['installed'], result['latest']))
+            kind = 'newer_than_published'
+        elif result['comparison'] == 'unsupported':
+            # Below minimum_supported_version: say what is needed, not just "idle".
+            state, kind = 'prerequisite_required', 'unsupported_version'
+
+        layout = self.layout()
+        image_updates = {True: 'supported', False: 'requires_reflash',
+                         None: 'unknown'}[layout['ab']]
+        if state == 'update_available' and layout['ab'] is False:
+            state = 'reflash_required'
+            reason = ('%s is published, but this unit has no A/B partition layout, which is a '
+                      'repartition and cannot be applied over the air. Package (Tier 1) updates '
+                      'still install normally; the image needs a hand-reflash. [%s]'
+                      % (result['latest'], layout['detail']))
+            kind = 'no_ab_layout'
+
+        # An image that is ready waits for the owner. A new check must not hide that.
+        staged = self.staged()
+        if staged and staged.get('version') == result['latest']:
+            state, reason, kind = 'ready', None, None
+        if state in ('update_available', 'ready') and (staged or {}).get('tier', 'image') == 'image':
+            blocked = trial_blocker(boot_info(self.env))
+            if blocked:
+                state, (kind, reason) = 'prerequisite_required', blocked
+        self.log('%s installed=%s latest=%s -> %s (image updates: %s)'
+                 % (result['product'] or '?', result['installed'], result['latest'],
+                    result['comparison'], image_updates))
+        return self.report_check(
+            state, product=result['product'] or None, installed=result['installed'],
+            latest=result['latest'], comparison=result['comparison'],
+            notes_url=result['notes_url'], reason=reason, reason_kind=kind,
+            catalogue_checked_at=result['catalogue_checked_at'],
+            image_updates=image_updates, layout=layout,
+            artifact=(staged or {}).get('artifact'),
+            tier=(staged or {}).get('tier'))
+
+    def layout(self):
+        """The partition layout, preferring boot-info's own answer to our inference."""
+        found = partition_layout(self.env)
+        boot = boot_info(self.env)
+        if boot.get('ab') is not None:
+            # boot-info knows the layout better than the guess from the disk.
+            found = dict(found, ab=boot['ab'],
+                         disk=boot.get('disk') or found['disk'],
+                         detail=boot.get('ab_reason')
+                         or 'boot-info reports ab=%s (%s)' % (boot['ab'], found['detail']))
+        return found
+
+    def cmd_download(self, source=None):
+        """Fetch the published file and its signature, nothing more. This is all the service does by itself."""
+        current = load_json(self.env.runtime_state)
+        if self.holds(current, 'downloading'):
+            # An install is under way: check, but do not pull an image beside it.
+            return self.cmd_check(source=source)
+        try:
+            with self.only_one('download'):
+                return self._download(source)
+        except Failure as e:
+            self.log(str(e))
+            if e.kind == 'busy':
+                return self.status()
+            return self.report_check('failed', reason=str(e), reason_kind=e.kind)
+
+    def _download(self, source):
+        result = check(self.env, source=source)
+        if result['comparison'] != 'update_available':
+            self.log('nothing to download (%s)' % result['comparison'])
+            return self.cmd_check(source=source)
+        staged = self.staged()
+        if staged and staged.get('version') == result['latest']:
+            # In the other partition set already, waiting for the owner.
+            return self.cmd_check(source=source)
+        # Without a second half the image can't be used, so don't load a gigabyte over somebody's mobile
+        # connection. The check still reports the version.
+        layout = self.layout()
+        if layout['ab'] is False:
+            self.log('not downloading %s: this unit cannot stage an image [%s]'
+                     % (result['latest'], layout['detail']))
+            return self.cmd_check(source=source)
+        name = os.path.basename((result['download_url'] or '').split('?', 1)[0])
+        if name in ('', '.', '..'):
+            reason = 'catalogue entry for %s has no download_url' % result['product']
+            return self.report_check('failed', reason=reason, latest=result['latest'],
+                                     reason_kind='no_download_url')
+
+        self.clear_old_downloads(latest=result['latest'])
+        destination = self.env.download_dir / name
+        logical = self.env.setting('WC_UPDATE_DOWNLOAD_DIR', '/data/updates')
+
+        def report(done, total, phase, state='downloading'):
+            return self.report_check(state, latest=result['latest'], comparison=result['comparison'],
+                                     artifact=str(destination),
+                                     progress={'done': done, 'total': total, 'phase': phase})
+
+        last = [0.0]
+
+        def progress(done, total, phase):
+            now = time.monotonic()
+            if phase == 'receiving' and now - last[0] < 2:
+                return
+            last[0] = now
+            report(done, total, phase)
+
+        def fetch(url, target, **kwargs):
+            return Download(self.env, url, target, logical_dir=logical, **kwargs).run()
+
+        signature = destination.with_name(name + '.sig')
+        try:
+            if not self.have_artifact(destination, result['sha256']):
+                if destination.exists():
+                    if time.time() - destination.stat().st_mtime < STILL_SENDING_SECONDS:
+                        self.log('%s is new and not complete; a phone may be sending it' % destination)
+                        # In the reply only: whoever asked for the download learns why there is none.
+                        return dict(self.cmd_check(source=source), reason_kind='still_arriving',
+                                    reason='this update is being sent to the sensor by an app')
+                    destination.unlink()    # not the update, and there may be no room for both
+                published = (result['download_url'], result['sha256'])
+                if self.mismatches.get(published, 0) >= 2:
+                    # Published wrongly, then. Another gigabyte every six hours changes nothing.
+                    raise Failure('the published file is not the one its catalogue entry describes; '
+                                  'waiting for a corrected one', kind='hash_mismatch')
+                report(0, result['size_bytes'], 'receiving')
+                fetch(result['download_url'], destination,
+                      expected_size=result['size_bytes'], progress=progress)
+                try:
+                    self.check_artifact(destination, result['sha256'])
+                except Failure:
+                    self.mismatches[published] = self.mismatches.get(published, 0) + 1
+                    raise
+            if not signature.is_file():
+                fetch(result['sig_url'] or (result['download_url'] + '.sig'), signature,
+                      limit=MAX_SIGNATURE_BYTES)
+        except Failure as e:
+            self.log(str(e))
+            return self.report_check('failed', reason=str(e), reason_kind=e.kind,
+                                     latest=result['latest'], artifact=str(destination))
+        # The PKCS#7 may be missing. With it the chain can be checked, and a missing key can be told from a
+        # damaged file.
+        chain_url = result['sig_chain_url'] or (result['download_url'] + '.p7')
+        chain = destination.with_name(name + '.p7')
+        try:
+            if not chain.is_file():
+                fetch(chain_url, chain, limit=MAX_SIGNATURE_BYTES)
+        except Failure as e:
+            self.log('no detached PKCS#7 (%s); the chain check will be skipped' % e)
+
+        self.log('downloaded %s' % destination)
+        return report(destination.stat().st_size, result['size_bytes'], 'complete', state='downloaded')
+
+    def have_artifact(self, path, sha256):
+        """Whether the whole published file is here already. It is hashed once and then remembered."""
+        if not sha256:
+            return False
+        try:
+            stat = path.stat()
+        except OSError:
+            return False
+        seen = {'name': path.name, 'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns, 'sha256': sha256.lower()}
+        if load_json(self.downloaded_file) == seen:
+            return True
+        if sha256_file(path) != seen['sha256']:
+            return False
+        atomic_json(self.downloaded_file, seen)
+        return True
+
+    def check_artifact(self, path, sha256):
+        """The hash the catalogue published, before anything calls this file downloaded."""
+        if not sha256 or self.have_artifact(path, sha256):
+            return              # no published hash: `stage` refuses that, in its own words
+        # Every byte arrived and they are not the update: nothing to resume from.
+        for end in ('', '.sig', '.p7'):
+            path.with_name(path.name + end).unlink(missing_ok=True)
+        raise Failure('the downloaded file is not the published update (its sha256 is different); '
+                      'it was deleted and is fetched again', kind='hash_mismatch')
+
+    def cmd_stage(self, **options):
+        return self.guarded(lambda: self._stage(**options))
+
+    def _stage(self, artifact=None, source=None, sha256=None, signature=None,
+               version=None, allow_downgrade=False, reinstall=False):
+        """Check a file, then write it to the inactive half, or keep a .deb ready.
+
+        `artifact` is given when a phone brought the file. The checks are the same: an app's word that a
+        file is good does not count.
+        """
+        result = None
+        if artifact is None or sha256 is None or version is None:
+            try:
+                result = check(self.env, source=source)
+            except Failure as e:
+                if artifact is None:
+                    return self.write_state('failed', reason=str(e), reason_kind=e.kind)
+                result = None
+        if artifact is None:
+            if not result or not result['download_url']:
+                return self.write_state('failed', reason_kind='nothing_to_stage',
+                                        reason='nothing to stage and no catalogue entry')
+            artifact = self.env.download_dir / os.path.basename(
+                result['download_url'].split('?', 1)[0])
+        # Absolute: install and the other system read this record from other folders.
+        artifact = Path(artifact).absolute()
+        if signature is not None:
+            signature = Path(signature).absolute()
+        if sha256 is None and result:
+            sha256 = result['sha256']
+        if version is None and result:
+            version = result['latest']
+
+        tier = 'package' if artifact.name.endswith('.deb') else 'image'
+        # A file without a --version would pass every check of the version. Then its name counts. If that
+        # says nothing either, it is said aloud and not taken for a yes.
+        if version is None:
+            version = filename_version(artifact.name)
+            if version:
+                self.log('no version given; taking %s from the filename' % version)
+
+        def refuse(state, reason, kind, **extra):
+            self.log(reason)
+            return self.write_state(state, tier=tier, artifact=str(artifact), latest=version,
+                                    reason=reason, reason_kind=kind, **extra)
+
+        # Gate 1: is there a second half? Asked before the hash, which takes minutes.
+        layout = self.layout() if tier == 'image' else {'ab': None, 'detail': 'n/a'}
+        if tier == 'image' and layout['ab'] is False:
+            return refuse('reflash_required',
+                          'this unit has no A/B partition layout, so an image cannot be staged '
+                          'over the air; it needs a hand-reflash. Package updates still work. '
+                          '[%s]' % layout['detail'],
+                          'no_ab_layout', image_updates='requires_reflash', layout=layout)
+
+        # Gate 1b: not beside a running trial.
+        if tier == 'image':
+            blocked = trial_blocker(boot_info(self.env))
+            if blocked:
+                return refuse('failed', blocked[1], blocked[0], layout=layout)
+
+        # Gate 2: not older. For images only: a package has versions of its own.
+        if tier == 'image':
+            installed = installed_image(self.env)['version']
+            if not version:
+                self.log('WARNING: nothing names a version for %s, so the rollback checks '
+                         'cannot run on it' % artifact.name)
+            ok, reason, kind = downgrade_guard(self.env, installed, version,
+                                               allow_downgrade, reinstall)
+            if not ok:
+                return refuse('downgrade_refused' if kind != 'already_installed' else 'up_to_date',
+                              reason, kind, layout=layout)
+
+        # Gate 3: does the file's name agree with the advertised version? A cheap look that finds a wrong
+        # link in the catalogue.
+        named = filename_version(artifact.name)
+        if version and named and compare_versions(named, version) != 'up_to_date':
+            return refuse('failed',
+                          'the artifact is named %s but the catalogue advertises %s; refusing '
+                          'to stage a file that is not the version that was asked for'
+                          % (named, version), 'version_mismatch', layout=layout)
+
+        self.write_state('verifying', tier=tier, artifact=str(artifact), latest=version,
+                         layout=layout)
+        try:
+            note = verify(self.env, artifact, sha256, signature)
+        except Failure as e:
+            if artifact.parent == self.env.download_dir and e.kind in ('signature_invalid', 'signature_unevidenced'):
+                # The bytes are the published ones, so it is the signature that is wrong.
+                # Kept, it would be refused for ever; the next download fetches it again.
+                for end in ('.sig', '.p7'):
+                    artifact.with_name(artifact.name + end).unlink(missing_ok=True)
+            return refuse('failed', str(e), e.kind, layout=layout)
+        # In its own words: it names the key that matched.
+        self.log(note)
+
+        radios = radio_inventory(self.env)
+        record = {
+            'tier': tier,
+            'artifact': str(artifact),
+            'sha256': sha256_file(artifact),
+            'version': version,
+            'staged_at_ms': int(time.time() * 1000),
+            'signature': str(signature) if signature else str(
+                artifact.with_name(artifact.name + '.sig')),
+            # How the sensor looks while it is well. After the restart there is nothing left to compare
+            # with.
+            'baseline': {
+                'radios': [driver for driver, _ in radios],
+                'radio_usb': radios,
+                'radio_fingerprint_kind': 'physical-wiphy-v1',
+                'board_identified': board_identified(self.env),
+                'failed_units': failed_units(self.env),
+                'tailscale': tailscale_baseline(self.env),
+            },
+        }
+
+        record['verify_note'] = note
+
+        if tier == 'image':
+            # From here the other partition set holds nothing anyone may install, until
+            # this stage has finished. The old record would still offer it.
+            self.staged_file.unlink(missing_ok=True)
+            self.returned_file.unlink(missing_ok=True)
+            self.write_state('staging', tier=tier, artifact=str(artifact), latest=version,
+                             verify_note=note, layout=layout)
+            helper = self.env.setting('WC_UPDATE_FLASH',
+                                      '/usr/local/sbin/update-alternate-partition')
+            code, out, err = self.env.run(
+                [helper, str(artifact)],
+                timeout=self.env.number('WC_UPDATE_FLASH_TIMEOUT', 3600))
+            if code != 0:
+                said = last_line(err) or last_line(out) or 'no output'
+                refused = helper_refusal(boot_info(self.env), said)
+                if refused:
+                    return refuse('failed', refused[1], refused[0], verify_note=note, layout=layout)
+                kind = helper_kind(said) or 'flash_failed'
+                return refuse('failed', 'update-alternate-partition failed (exit %d): %s' % (code, said),
+                    kind, verify_note=note, layout=layout)
+            record['flashed'] = True
+
+            # Gate 4, the one that counts: the version written inside the image. If it can't be read, that
+            # is noted and not a failure.
+            found, detail = staged_version(self.env)
+            record['staged_marker'] = found
+            record['staged_marker_detail'] = detail
+            # No version was given: then the one in the image counts.
+            if found and not version:
+                record['version'] = version = found
+            if found and version and compare_versions(found, version) != 'up_to_date':
+                return refuse('failed',
+                              'the inactive set now carries %s but the catalogue advertised %s '
+                              '(%s); NOT recording it as staged' % (found, version, detail),
+                              'version_mismatch', verify_note=note, layout=layout)
+            if not found:
+                self.log('staged version unverified: %s' % detail)
+
+        self.staged_file.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(self.staged_file, record, durable=True)
+        self.log('staged %s %s; waiting for the user to install' % (tier, version or artifact.name))
+        return self.write_state('ready', tier=tier, artifact=str(artifact), latest=version,
+                                staged_version=version, verify_note=note, layout=layout)
+
+    def cmd_discard(self):
+        """Forget a prepared image that can no longer be started, so that `download` and `stage` make it again.
+
+        Without this the only way out was a restart of the sensor: `download` sees the
+        version in the other partition set and has nothing to do.
+        """
+        return self.guarded(self._discard)
+
+    def _discard(self):
+        blocked = trial_blocker(boot_info(self.env))
+        if blocked:
+            # `confirm` still reads the record.
+            return self.write_state('failed', reason=blocked[1], reason_kind=blocked[0])
+        # The remembered hash goes too: a file that went bad on the card kept its size and
+        # its time, and would be taken for the published one again.
+        for path in (self.staged_file, self.downloaded_file):
+            path.unlink(missing_ok=True)
+        self.log('the prepared update was discarded')
+        return self.write_state('idle', reason='The prepared update was discarded; stage it again to install.',
+                                reason_kind='staged_discarded')
+
+    def cmd_line(self, line):
+        """Follow the stable versions or the betas from now on. Installs nothing."""
+        return self.guarded(lambda: self._line(line))
+
+    def _line(self, line):
+        blocked = trial_blocker(boot_info(self.env))
+        if blocked:
+            return self.write_state('failed', reason=blocked[1], reason_kind=blocked[0])
+        if line != update_line(self.env) and self.staged():
+            # Prepared for the other line. Nobody should be asked to install it now.
+            for path in (self.staged_file, self.downloaded_file):
+                path.unlink(missing_ok=True)
+        atomic_json(self.env.state_dir / 'line.json', {'line': line}, durable=True)
+        self.log('this sensor follows the %s versions now' % line)
+        return self.write_state('idle', reason='Follows the %s versions; not checked since.' % line,
+                                reason_kind='line_changed')
+
+    def cmd_install(self, force=False, dry_run=False):
+        return self.guarded(lambda: self._install(force, dry_run))
+
+    def _install(self, force, dry_run):
+        """Started by the owner: the safety checks, then the restart into the new version, or the package.
+
+        Nothing calls this by a timer, and nothing should: a sensor must not restart in the middle of a
+        survey.
+        """
+        staged = self.staged()
+        checks = safety_checks(self.env, staged)
+        failed = [(n, d) for n, ok, d in checks if not ok]
+        payload = [{'name': n, 'ok': ok, 'detail': d} for n, ok, d in checks]
+        for name, ok, detail in checks:
+            self.log('%-30s %s  %s' % (name, 'ok  ' if ok else 'FAIL', detail))
+        if failed and not force:
+            reason = '; '.join('%s: %s' % (n, d) for n, d in failed)
+            return self.write_state('ready' if staged else 'idle', checks=payload,
+                                    tier=(staged or {}).get('tier'),
+                                    artifact=(staged or {}).get('artifact'),
+                                    latest=(staged or {}).get('version'),
+                                    reason='refused: ' + reason,
+                                    reason_kind='safety_check_failed')
+        if failed:
+            self.log('--force given: proceeding past %d failed safety check(s)' % len(failed))
+        if not staged:
+            return self.write_state('idle', reason='nothing staged to install', checks=payload)
+
+        if staged.get('tier') == 'package':
+            return self._install_package(staged, payload, dry_run)
+        return self._install_image(staged, payload, dry_run)
+
+    def _install_package(self, staged, checks, dry_run):
+        installer = self.env.setting('WC_UPDATE_DEB_INSTALLER',
+                                     '/usr/local/sbin/wc-install-deb')
+        argv = [installer, staged['artifact']]
+        bridge_installer = self.env.path('usr/local/lib/wc-unified/wc_bridge_install.py')
+        if installer == '/usr/local/sbin/wc-install-deb' and bridge_installer.is_file():
+            argv = ['/usr/bin/python3', str(bridge_installer), staged['artifact']]
+        if dry_run:
+            self.log('dry run: would exec %s' % ' '.join(argv))
+            return self.write_state('ready', tier='package', checks=checks,
+                                    artifact=staged['artifact'], latest=staged.get('version'),
+                                    reason='dry run')
+        self.write_state('installing', tier='package', checks=checks,
+                         artifact=staged['artifact'], latest=staged.get('version'))
+        code, out, err = self.env.run(argv, timeout=self.env.number('WC_UPDATE_DEB_TIMEOUT', 600))
+        if code != 0:
+            reason = 'package install failed (exit %d): %s' % (
+                code, last_line(err) or last_line(out) or 'no output')
+            self.log(reason)
+            return self.write_state('failed', tier='package', artifact=staged['artifact'],
+                                    latest=staged.get('version'), reason=reason, checks=checks,
+                                    reason_kind='package_install_failed')
+        # A package needs no trial: its installer reports a half-configured package by itself.
+        try:
+            self.staged_file.unlink()
+        except OSError:
+            pass
+        self.log('package installed')
+        return self.write_state('committed', tier='package', artifact=staged['artifact'],
+                                latest=staged.get('version'), checks=checks)
+
+    def _install_image(self, staged, checks, dry_run):
+        if not staged.get('flashed'):
+            return self.write_state('failed', tier='image', checks=checks,
+                                    artifact=staged.get('artifact'),
+                                    reason_kind='not_flashed',
+                                    reason='staged record does not say the image was flashed')
+        boot = boot_info(self.env)
+        blocked = trial_blocker(boot)
+        if blocked:
+            # Before the pending record: writing it would replace the running trial's.
+            return self.write_state('failed', tier='image', artifact=staged.get('artifact'),
+                                    latest=staged.get('version'), reason=blocked[1], checks=checks,
+                                    reason_kind=blocked[0], boot=boot)
+        record = dict(staged)
+        record['baseline'], notes = baseline_at_install(self.env, staged.get('baseline'))
+        for note in notes:
+            self.log(note)
+        record['pending'] = True
+        record['tryboot_from'] = boot.get('active')
+        record['from_version'] = installed_image(self.env)['version']
+        record['requested_at_ms'] = int(time.time() * 1000)
+        # As long as this start lasts, the restart has not happened and this is no trial yet.
+        record['boot_id'] = (read_text(self.env.path('proc/sys/kernel/random/boot_id')) or '').strip()
+        if not dry_run:
+            # A preflight is no trial: its record made the next ordinary start report an
+            # update that did not stay, although nobody had started one.
+            self.pending_file.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json(self.pending_file, record, durable=True)
+        if not self.env.shared_state():
+            # Not fatal: `confirm` decides from boot-info; this record only supports it.
+            self.log('WARNING: %s is on the root filesystem, so the pending marker will not '
+                     'be visible after the tryboot; confirm will rely on boot-info alone'
+                     % self.env.state_dir)
+
+        helper = self.env.setting('WC_UPDATE_TRYBOOT', '/usr/local/sbin/tryboot-alternate')
+        if dry_run:
+            code, out, err = self.env.run([helper, '--check'], timeout=60)
+            self.log('dry run: tryboot-alternate --check exited %d' % code)
+            if code not in (0, 124):        # 124: it has not said no, it has not answered
+                said = last_line(err) or last_line(out) or 'no output'
+                kind, reason = helper_refusal(boot_info(self.env), said) or (helper_kind(said) or 'tryboot_failed', said)
+                return self.write_state('ready', tier='image', checks=checks, artifact=staged.get('artifact'),
+                                        latest=staged.get('version'), reason=reason, reason_kind=kind, boot=boot)
+            return self.write_state('ready', tier='image', checks=checks,
+                                    artifact=staged.get('artifact'),
+                                    latest=staged.get('version'), reason='dry run', boot=boot)
+        self.write_state('installing', tier='image', checks=checks,
+                         artifact=staged.get('artifact'), latest=staged.get('version'),
+                         boot=boot, reason='rebooting into the alternate partition set')
+        self.log('handing over to %s; the firmware reverts on its own if it does not boot'
+                 % helper)
+        code, out, err = self.env.run([helper], timeout=self.env.number(
+            'WC_UPDATE_TRYBOOT_TIMEOUT', 120))
+        # Reaching here at all usually means the reboot did not happen.
+        if code != 0:
+            said = last_line(err) or last_line(out) or 'no output'
+            reason, kind = 'tryboot-alternate failed (exit %d): %s' % (code, said), helper_kind(said) or 'tryboot_failed'
+            if code == 124:
+                kind = 'no_restart'     # not refused: the boot record may be written, and the restart may still come
+            kind, reason = helper_refusal(boot_info(self.env), said) or (kind, reason)
+            self.log(reason)
+            if code != 124:
+                self.note_trial(refused=True)
+            return self.write_state('failed', tier='image', artifact=staged.get('artifact'),
+                                    latest=staged.get('version'), reason=reason, checks=checks,
+                                    reason_kind=kind)
+        return self.write_state('installing', tier='image', checks=checks,
+                                artifact=staged.get('artifact'),
+                                latest=staged.get('version'), boot=boot,
+                                reason='tryboot issued')
+
+    def note_trial(self, **fields):
+        """Add to the pending record what this trial came to, for the system it returns to."""
+        pending = load_json(self.pending_file)
+        if not isinstance(pending, dict):
+            return
+        try:
+            atomic_json(self.pending_file, dict(pending, **fields), durable=True)
+        except OSError as e:
+            self.log('could not record the trial: %s' % e)
+
+    def go_back(self, words):
+        """Ask for the one restart that ends this trial, and leave the reason for the owner."""
+        self.note_trial(failed='; '.join(words))
+        # Once per prepared update, and not while a capture is running (wc-userlayer).
+        helper = self.env.setting('WC_UPDATE_USERLAYER', '/usr/local/sbin/wc-userlayer')
+        code, out, err = self.env.run([helper, 'rollback'] + words, timeout=60)
+        self.log('rollback: %s' % (last_line(out) or last_line(err) or 'exit %d' % code))
+
+    def trial_ended(self, pending, boot):
+        """On the first start after a trial, in the system that is now the default.
+
+        Usually the previous one: the trial failed its checks, hung, or lost power.
+        Say which, because the only other sign is a version that did not change. The
+        new one, when the power went between the commit and its clean-up.
+        """
+        version, before = pending.get('version'), pending.get('from_version')
+        if pending.get('handed_back'):
+            return              # not over: this system stages it again (wc_handback)
+        if pending.get('tryboot_from') in ('A', 'B') and pending['tryboot_from'] != boot['active']:
+            self.log('the update to %s was committed before this start' % version)
+            self.after_commit(version)
+            return
+        if pending.get('failed'):
+            what = 'it did not pass its checks: ' + pending['failed']
+        elif pending.get('trial_started'):
+            what = 'it restarted or lost power before its checks were finished'
+        else:
+            # Or it is a version up to 2.1.61, which leaves no trace of its own.
+            what = 'it did not start, or did not get through its checks'
+        message = 'The update to %s was not kept: %s. This sensor is back on %s; nothing was lost.' % (
+            version, what, before or installed_image(self.env)['version'])
+        self.log(message)
+        try:
+            atomic_json(self.returned_file, {'version': version, 'from_version': before, 'message': message,
+                                             'at_ms': int(time.time() * 1000)}, durable=True)
+        except OSError as e:
+            self.log('could not record the returned update: %s' % e)
+        self.write_state('failed', tier='image', boot=boot, latest=version, reason=message,
+                         reason_kind='trial_returned')
+
+    def after_commit(self, version):
+        """The rest of a commit. The boot record is written, so none of this may fail it."""
+        self._clear_pending()
+        helper = self.env.setting('WC_UPDATE_USERLAYER', '/usr/local/sbin/wc-userlayer')
+        self.env.run([helper, 'finish'], timeout=30)
+        # Raise the clock-free rollback floor only here, on the boot where the new
+        # image has proved it works. Recording it at stage time would leave a unit
+        # whose update was reverted refusing the version it is actually running.
+        try:
+            self.returned_file.unlink(missing_ok=True)
+            floor = raise_install_floor(self.env, version)
+            self.log('committed the new partition set (install floor now %s)' % floor)
+        except OSError as e:
+            self.log('committed the new partition set; the install floor was not written: %s' % e)
+
+    def cmd_confirm(self, dry_run=False):
+        """Runs at every start. Keep a new version that is healthy; otherwise go back.
+
+        Going back is one ordinary restart, because a version that was not committed is started only once.
+        It is asked for here, since nobody may be near the sensor.
+        """
+        boot = boot_info(self.env)
+        pending = load_json(self.pending_file)
+        pending = pending if isinstance(pending, dict) else None
+
+        if boot['trybooted'] is False or (boot['trybooted'] is True and
+                                          boot['active'] == boot['default']):
+            self.log('no uncommitted trial (active %s, default %s); nothing to confirm'
+                     % (boot['active'], boot['default']))
+            had_staged = not dry_run and self.staged_file.exists()
+            if not dry_run:
+                self._clear_pending()
+            # Refused before the restart, and no trial since: nothing that could have ended.
+            refused = (pending or {}).get('refused') and not (pending.get('trial_started') or pending.get('failed'))
+            if pending and not refused and not dry_run:
+                self.trial_ended(pending, boot)
+            elif had_staged:
+                # The prepared update is gone, so nothing may say "ready" any more. Written only when
+                # something was thrown away: an ordinary start leaves update.json alone.
+                self.write_state('idle', reason='The staged image was discarded at boot; '
+                                 'stage it again to install.',
+                                 reason_kind='staged_discarded')
+            # Not self.status(): that may say "failed" because of the last check of the catalogue. This
+            # service would then count as failed at every ordinary start, and a real failure would go
+            # unnoticed.
+            document = self.status()
+            document['state'] = 'idle'
+            document['reason'] = 'not a tryboot; nothing to confirm'
+            document['reason_kind'] = 'nothing_to_confirm'
+            return document
+        if boot['trybooted'] is None and not pending:
+            self.log('boot state unknown and no pending record; doing nothing')
+            # As above: doing nothing is right here, and no failure.
+            document = self.status()
+            document['state'] = 'idle'
+            document['reason'] = 'boot state unknown and nothing pending; nothing to confirm'
+            document['reason_kind'] = 'nothing_to_confirm'
+            return document
+        if boot['trybooted'] is None:
+            self.log('boot state unknown; proceeding on the pending record from %s'
+                     % (pending or {}).get('tryboot_from'))
+
+        baseline = (pending or {}).get('baseline') or (self.staged() or {}).get('baseline')
+        self.write_state('confirming', tier='image', boot=boot,
+                         latest=(pending or {}).get('version'))
+        if not dry_run:
+            self.note_trial(trial_started=int(time.time() * 1000))
+        prepared = {} if dry_run else user_layer_prepare(self.env, pending)
+        if prepared.get('state') == 'handing_back':
+            # Not a failure and not a rollback: the previous slot stages this
+            # same update again with the owner's changes, then restarts into it.
+            self.log('keeping the owner\'s changes: %s' % prepared.get('message'))
+            self.note_trial(handed_back=True)
+            return self.write_state('installing', tier='image', boot=boot,
+                                    latest=(pending or {}).get('version'),
+                                    reason=prepared.get('message'), reason_kind='keeping_apps')
+        checks = health_checks(self.env, baseline)
+        payload = [{'name': n, 'ok': ok, 'detail': d} for n, ok, d in checks]
+        for name, ok, detail in checks:
+            self.log('%-30s %s  %s' % (name, 'ok  ' if ok else 'FAIL', detail))
+        failed = [n for n, ok, _ in checks if not ok]
+
+        if failed:
+            lost = list((baseline or {}).get('radios') or [])
+            for driver in radio_fingerprint(self.env):
+                if driver in lost:
+                    lost.remove(driver)
+            words = [owner_words(n, d, lost) for n, ok, d in checks if not ok]
+            reason = ('health checks failed (%s); NOT committing. This sensor restarts into the '
+                      'previous version by itself: %s.' % (', '.join(failed), '; '.join(words)))
+            self.log(reason)
+            if not dry_run:
+                self.go_back(words)
+            return self.write_state('failed', tier='image', boot=boot, checks=payload,
+                                    latest=(pending or {}).get('version'), reason=reason,
+                                    reason_kind='health_check_failed')
+
+        helper = self.env.setting('WC_UPDATE_COMMIT', '/usr/local/sbin/commit-current-partition')
+        if dry_run:
+            self.log('dry run: would exec %s' % helper)
+            return self.write_state('confirming', tier='image', boot=boot, checks=payload,
+                                    reason='dry run')
+        code, out, err = self.env.run([helper], timeout=self.env.number(
+            'WC_UPDATE_COMMIT_TIMEOUT', 120))
+        if code != 0:
+            said = last_line(err) or last_line(out) or 'no output'
+            reason = 'commit-current-partition failed (exit %d): %s' % (code, said)
+            self.log(reason)
+            # Either record is a good one: the next start uses whichever was written.
+            self.go_back(['the new version could not be kept (%s)' % said])
+            return self.write_state('failed', tier='image', boot=boot, checks=payload,
+                                    reason=reason, reason_kind='commit_failed')
+        version = (pending or {}).get('version')
+        self.after_commit(version)
+        # The trial boot restored the owner's Pi 5 panel into a boot tree its
+        # stager left without it (wc-display-restore). The overlay is loaded by
+        # the firmware, so it shows after one restart: deferred while a capture
+        # or measurement holds the broker, like the user-layer rollback.
+        if self.env.path('run/wlan-commander/display-restored').exists():
+            helper = self.env.setting('WC_UPDATE_USERLAYER', '/usr/local/sbin/wc-userlayer')
+            launcher = self.env.setting('WC_UPDATE_SYSTEMD_RUN', '/usr/bin/systemd-run')
+            self.env.run([launcher, '--quiet', '--collect', '--unit=wc-display-restart',
+                          helper, 'reboot-when-idle'], timeout=30)
+            self.log('restarting once when idle so the restored touchscreen setting takes effect')
+        # The boot as it is now: the confirm-time snapshot still names the old
+        # default set, which a phone would read as "committed to the other one".
+        after = boot_info(self.env)
+        return self.write_state('committed', tier='image', boot=after if after.get('default') else boot,
+                                checks=payload, latest=version)
+
+    def _clear_pending(self):
+        for path in (self.pending_file, self.staged_file):
+            try:
+                path.unlink()
+            except OSError as e:
+                if e.errno != errno.ENOENT:
+                    self.log('could not remove %s: %s' % (path, e))
+
+    def clear_old_downloads(self, latest=None):
+        """Delete downloaded updates this sensor has no more use for: about 1 GB each.
+
+        Goes: a release that is not newer than the running one, or older than `latest`. Stays: files not
+        named like a release, the prepared one, anything written in the last hour (a phone may be sending
+        it), and everything during a stage, an install or a trial.
+        """
+        current = load_json(self.env.runtime_state)
+        if self.pending_file.exists() or self.holds(current, 'downloading'):
+            return []
+        if any(self.env.state_dir.parent.glob('.ota-*')):
+            # A stage that lost power left its copy of the update, 1.5 GB. The helper
+            # knows whether one is running: it would hold the lock.
+            helper = self.env.setting('WC_UPDATE_FLASH', '/usr/local/sbin/update-alternate-partition')
+            code, _, err = self.env.run([helper, '--clean'], timeout=300)
+            self.log('removed what an interrupted update left' if code == 0 else
+                     'could not remove what an interrupted update left: ' + last_line(err))
+        running = installed_image(self.env)['version']
+        staged = os.path.basename((self.staged() or {}).get('artifact') or '')
+        try:
+            files = sorted(self.env.download_dir.iterdir())
+        except OSError:
+            return []
+        removed = []
+        for path in files:
+            match = RELEASE_FILE.match(path.name)
+            if not match or path.is_symlink() or (staged and path.name.startswith(staged)):
+                continue
+            version = match.group(1)
+            if (compare_versions(running, version) not in ('up_to_date', 'newer')
+                    and compare_versions(version, latest) != 'update_available'):
+                continue
+            try:
+                if time.time() - path.stat().st_mtime < STILL_SENDING_SECONDS:
+                    continue
+                path.unlink()
+                removed.append(path.name)
+            except OSError as e:
+                self.log('could not remove %s: %s' % (path, e))
+        if removed:
+            self.log('removed downloads no longer needed: ' + ', '.join(removed))
+        return removed
+
+    def cmd_daemon(self, interval, source=None, once=False, pause=None):
+        """Check now and then, download if that is on, and never install.
+
+        `pause(seconds)` waits and says whether to stop; the tests bring their own.
+        """
+        if pause is None:
+            stopped = threading.Event()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    signal.signal(sig, lambda _sig, _frame: stopped.set())
+                except ValueError:
+                    pass  # not the main thread (tests)
+            pause = stopped.wait
+        self.status()  # a valid update.json exists from the first second
+        failures = 0
+        while True:
+            try:
+                self.clear_old_downloads()
+                if self.env.flag('WC_UPDATE_AUTO_DOWNLOAD', True):
+                    document = self.cmd_download(source=source)
+                else:
+                    document = self.cmd_check(source=source)
+            except Failure as e:
+                self.log(str(e))
+                document = self.report_check('failed', reason=str(e), reason_kind=e.kind)
+            except OSError as e:
+                # A full /data must not kill the service; the next tick may find room.
+                self.log('update cycle: %s' % e)
+                document = self.report_check('failed', reason=str(e), reason_kind='io_error')
+            except Exception as e:
+                # Whatever the network handed us must not kill it either: systemd would
+                # start it again every minute, and each start asks the network again.
+                self.log('update cycle: %s: %s' % (type(e).__name__, e))
+                document = self.report_check('failed', reason='%s: %s' % (type(e).__name__, e),
+                                             reason_kind='check_failed')
+            if once:
+                break
+            outcome = document.get('catalogue') or {}
+            failures = failures + 1 if outcome.get('reason_kind') in RETRY_SOON else 0
+            wait = min(interval, RETRY_FIRST_SECONDS * 2 ** min(failures - 1, 20)) if failures else interval
+            if pause(wait):
+                break
+        return self.status()
+
+
+# --------------------------------------------------------------------------
+
+def require_root(env):
+    if os.geteuid() != 0 and str(env.root) == '/':
+        print('wc-update: must run as root', file=sys.stderr)
+        raise SystemExit(2)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='wc-update', description=__doc__.splitlines()[0])
+    parser.add_argument('--root', default='/', help=argparse.SUPPRESS)
+    parser.add_argument('--catalogue', help='local file or URL, overriding WC_UPDATE_CATALOGUE_URL')
+    parser.add_argument('--json', action='store_true', help='print update.json and nothing else')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='install/confirm only: run the checks, exec nothing that reboots '
+                             'or writes a partition (stage and download refuse it)')
+    sub = parser.add_subparsers(dest='command')
+
+    sub.add_parser('check', help='compare the installed version against the catalogue')
+    sub.add_parser('download', help='fetch the published artifact and its signature')
+
+    stage = sub.add_parser('stage', help='verify and write into the inactive partition set')
+    stage.add_argument('artifact', nargs='?',
+                       help='a file the phone pushed; omit to use the downloaded one')
+    stage.add_argument('--sha256', help='expected hash when there is no catalogue entry')
+    stage.add_argument('--signature', help='detached signature (default: <artifact>.sig)')
+    stage.add_argument('--version', help='version this artifact carries')
+    stage.add_argument('--allow-downgrade', action='store_true',
+                       help="stage a version older than the installed one, or older than "
+                            "this unit's install floor. A signed older image verifies "
+                            "perfectly, so this flag is the whole rollback defence.")
+    stage.add_argument('--reinstall', action='store_true',
+                       help='stage a version that is already installed')
+
+    sub.add_parser('discard', help='forget the staged image, so that download and stage make it again')
+
+    line = sub.add_parser('line', help='follow the stable versions or the betas; installs nothing')
+    line.add_argument('line', choices=LINES)
+
+    install = sub.add_parser('install', help='safety checks, then tryboot or dpkg. User-triggered.')
+    install.add_argument('--force', action='store_true',
+                         help='proceed past failed safety checks (records which ones)')
+
+    sub.add_parser('confirm', help='post-tryboot health checks, then commit if healthy')
+    sub.add_parser('status', help='print the current update.json')
+
+    daemon = sub.add_parser('daemon', help='periodic check and auto-download; never installs')
+    daemon.add_argument('--interval', type=float, default=None,
+                        help='seconds between checks (default: WC_UPDATE_INTERVAL, else 6 h)')
+    daemon.add_argument('--once', action='store_true')
+
+    args = parser.parse_args(argv)
+    command = args.command or 'status'
+    # Only install and confirm have a dry run. stage and download write, so they refuse instead of doing it
+    # for real.
+    if args.dry_run and command not in ('install', 'confirm', 'check', 'status'):
+        parser.error(f'--dry-run applies to install and confirm; {command} has no dry run')
+
+    env = Env(root=args.root)
+    if command in ('stage', 'discard', 'line', 'install', 'confirm'):
+        require_root(env)
+    updater = Updater(env, log=(lambda m: None) if args.json else None)
+
+    if command == 'check':
+        document = updater.cmd_check(source=args.catalogue)
+    elif command == 'download':
+        document = updater.cmd_download(source=args.catalogue)
+    elif command == 'stage':
+        document = updater.cmd_stage(artifact=args.artifact, source=args.catalogue,
+                                     sha256=args.sha256, signature=args.signature,
+                                     version=args.version,
+                                     allow_downgrade=args.allow_downgrade,
+                                     reinstall=args.reinstall)
+    elif command == 'discard':
+        document = updater.cmd_discard()
+    elif command == 'line':
+        document = updater.cmd_line(args.line)
+    elif command == 'install':
+        document = updater.cmd_install(force=args.force, dry_run=args.dry_run)
+    elif command == 'confirm':
+        document = updater.cmd_confirm(dry_run=args.dry_run)
+    elif command == 'daemon':
+        # The unit passes no --interval, so the setting lives in one place
+        # (/etc/default/wc-update) rather than being split between a file and an
+        # ExecStart line that would expand to an empty argument when unset.
+        interval = args.interval or env.number('WC_UPDATE_INTERVAL', 6 * 3600)
+        document = updater.cmd_daemon(max(60, interval), source=args.catalogue, once=args.once)
+    else:
+        document = updater.status()
+
+    if args.json:
+        print(json.dumps(document, separators=(',', ':'), sort_keys=True))
+    # Exit code is about this invocation, not about whether an update exists:
+    # `check` finding nothing new is a successful check, and a check that failed
+    # beside an install transaction failed even though `state` is the install's.
+    # The service was told to stop: what its last check found is not its exit code.
+    if command == 'daemon' and not args.once:
+        return 0
+    failed = document.get('state') == 'failed' or (
+        command in ('check', 'download') and (document.get('catalogue') or {}).get('ok') is False)
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

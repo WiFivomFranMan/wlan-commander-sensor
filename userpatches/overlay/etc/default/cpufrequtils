@@ -1,0 +1,6 @@
+# Applied by Armbian's existing hardware optimization service at each boot.
+# These are CPU frequency limits, not temperature-controlled throttling.
+ENABLE=true
+GOVERNOR=ondemand
+MIN_SPEED=1200000
+MAX_SPEED=1800000

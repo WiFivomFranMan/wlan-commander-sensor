@@ -1,0 +1,951 @@
+#!/usr/bin/env python3
+"""Look at a wired port: speed, neighbour (LLDP, CDP), cable test, and signal quality at 10 Gbit/s."""
+import argparse
+import ctypes
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+SYS_NET = Path('/sys/class/net')
+RUN_DIR = Path('/run/wlan-commander')
+
+SIOCGMIIPHY = 0x8947
+SIOCGMIIREG = 0x8948
+MDIO_PHY_ID_C45 = 0x8000
+C45_MMD_PMA_PMD = 1
+C45_REG_10G_SNR_STATUS = 130
+C45_REG_10G_SNR_PAIRS = (133, 134, 135, 136)
+
+WIRED_PREFIXES = ('eth', 'end', 'enp', 'enu', 'ens', 'eno', 'lan', 'wan')
+TEN_G_DRIVERS = ('rtl8261', 'qca81', 'atlantic', 'aqc107', '88x3310', 'mv88x3310', 'ixgbe', 'mlx', 'bnxt', 'ice', 'i40e')
+# Upstream Linux phylib drivers verified to implement .cable_test_start / .cable_test_tdr_start.
+CABLE_TEST_PHY_PREFIXES = ('rtl822', 'yt85', 'marvell 88e', 'marvell 88x', 'aquantia', 'dp838', 'mt7530', 'bcm54810', 'bcm89')
+TDR_PHY_PREFIXES = ('marvell 88e', 'marvell 88x', 'aquantia', 'dp838', 'bcm54810', 'bcm89')
+UNSUPPORTED_PHY_EXACT = ('', 'generic phy', 'broadcom bcm54210e', 'rtl8211f gigabit ethernet')
+
+
+def _read_text(path: Path, default: str = '') -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return default
+
+
+def _run(cmd, timeout=15):
+    return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _valid_iface(iface: str, sys_net: Path = SYS_NET) -> bool:
+    if not iface or not re.fullmatch(r'[A-Za-z0-9._:-]{1,32}', iface):
+        return False
+    return (sys_net / iface).exists()
+
+
+def _is_wired_candidate(dev: Path) -> bool:
+    name = dev.name
+    if name == 'lo' or name.startswith(('veth', 'docker', 'br-', 'wc-tap', 'virbr', 'tun', 'tap', 'pan', 'sit', 'wl')):
+        return False
+    if (dev / 'wireless').exists() or (dev / 'phy80211').exists():
+        return False
+    if (dev / 'bridge').exists():
+        return False
+    dev_type = _read_text(dev / 'type')
+    if dev_type and dev_type != '1':
+        return False
+    if name.startswith(WIRED_PREFIXES):
+        return True
+    uevent = _read_text(dev / 'uevent')
+    if 'DEVTYPE=wlan' in uevent or 'DEVTYPE=wwan' in uevent or 'DEVTYPE=bridge' in uevent:
+        return False
+    return bool((dev / 'device').exists())
+
+
+def _parse_addr_token(token: str) -> tuple[str | None, str | None]:
+    val = token.strip()
+    if not val:
+        return None, None
+    if val.startswith('['):
+        # e.g. [fe80::1]%eth0:22 or [fe80::1%eth0]:22
+        val = val.rsplit(':', 1)[0]
+        val = val.replace('[', '').replace(']', '')
+    elif val.count(':') == 1 and '.' in val:
+        val = val.rsplit(':', 1)[0]
+    zone = None
+    if '%' in val:
+        val, zone = val.split('%', 1)
+    if val.startswith('::ffff:'):
+        val = val[7:]
+    return (val or None), (zone or None)
+
+
+def _ssh_endpoints(run_fn=_run, ssh_ip: str | None = None) -> tuple[set[str], set[str]]:
+    ips: set[str] = set()
+    ifaces: set[str] = set()
+    if ssh_ip is not None:
+        ip, zone = _parse_addr_token(ssh_ip)
+        if ip:
+            ips.add(ip)
+        if zone:
+            ifaces.add(zone)
+        return ips, ifaces
+    conn = os.environ.get('SSH_CONNECTION', '').strip()
+    parts = conn.split()
+    if len(parts) >= 3:
+        ip, zone = _parse_addr_token(parts[2])
+        if ip:
+            ips.add(ip)
+        if zone:
+            ifaces.add(zone)
+    if not ips and not ifaces:
+        res = run_fn(['ss', '-Htn', 'state', 'established', '(', 'sport', '=', ':22', ')'], timeout=3)
+        if res.returncode == 0 and res.stdout.strip():
+            for line in res.stdout.splitlines():
+                cols = line.split()
+                if len(cols) >= 4:
+                    ip, zone = _parse_addr_token(cols[-2])
+                    if ip:
+                        ips.add(ip)
+                    if zone:
+                        ifaces.add(zone)
+    return ips, ifaces
+
+
+def _ip_addresses(run_fn=_run) -> dict[str, dict[str, list[str]]]:
+    result: dict[str, dict[str, list[str]]] = {}
+    res = run_fn(['ip', '-j', 'addr'], timeout=5)
+    if res.returncode != 0 or not res.stdout.strip():
+        return result
+    try:
+        items = json.loads(res.stdout)
+    except ValueError:
+        return result
+    for entry in items:
+        ifname = entry.get('ifname')
+        if not ifname:
+            continue
+        v4, v6 = [], []
+        for addr in entry.get('addr_info', []):
+            local = addr.get('local')
+            prefix = addr.get('prefixlen')
+            if not local:
+                continue
+            cidr = f'{local}/{prefix}' if prefix is not None else local
+            if addr.get('family') == 'inet':
+                v4.append(cidr)
+            elif addr.get('family') == 'inet6':
+                v6.append(cidr)
+        result[ifname] = {'ipv4': v4, 'ipv6': v6}
+    return result
+
+
+def _default_route_ifaces(run_fn=_run) -> set[str]:
+    owners = set()
+    for flag in ('-4', '-6'):
+        res = run_fn(['ip', '-j', flag, 'route', 'show', 'default'], timeout=5)
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                for route in json.loads(res.stdout):
+                    if route.get('dev'):
+                        owners.add(route['dev'])
+            except ValueError:
+                pass
+    return owners
+
+
+def _driver_name(dev: Path, iface: str, run_fn=_run) -> str:
+    driver_link = dev / 'device/driver'
+    if driver_link.is_symlink():
+        return os.path.basename(os.readlink(driver_link))
+    res = run_fn(['ethtool', '-i', iface], timeout=5)
+    if res.returncode == 0:
+        for line in res.stdout.splitlines():
+            if line.lower().startswith('driver:'):
+                return line.split(':', 1)[1].strip()
+    return ''
+
+
+def _phy_driver_name(dev: Path) -> str:
+    phy_drv = dev / 'phydev/driver'
+    if phy_drv.is_symlink():
+        return os.path.basename(os.readlink(phy_drv))
+    return ''
+
+
+def _parse_modes_section(lines: list[str], header_prefix: str) -> list[str]:
+    modes = []
+    capturing = False
+    for line in lines:
+        stripped = line.strip()
+        if line.startswith('\t' + header_prefix) or stripped.startswith(header_prefix):
+            capturing = True
+            rest = stripped.split(':', 1)[1].strip() if ':' in stripped else ''
+            if rest and rest.lower() != 'not reported':
+                modes.extend(rest.split())
+            continue
+        if capturing:
+            if ':' in line and not line.startswith((' ', '\t')):
+                break
+            if re.match(r'^\s*[A-Za-z][A-Za-z0-9 /-]+:\s*', line):
+                break
+            if stripped and stripped.lower() != 'not reported':
+                modes.extend(stripped.split())
+    return modes
+
+
+def _mode_speed_mbps(mode: str) -> int:
+    m = re.match(r'^(\d+)base', mode, re.I)
+    return int(m.group(1)) if m else 0
+
+
+def parse_ethtool(text: str) -> dict:
+    lines = text.splitlines()
+    supported = _parse_modes_section(lines, 'Supported link modes:')
+    advertised = _parse_modes_section(lines, 'Advertised link modes:')
+    partner = _parse_modes_section(lines, 'Link partner advertised link modes:')
+    speed_mbps = None
+    duplex = None
+    auto_neg = None
+    link_detected = None
+    master_slave = None
+    for line in lines:
+        s = line.strip()
+        if s.startswith('Speed:'):
+            val = s.split(':', 1)[1].strip()
+            m = re.match(r'^(\d+)\s*Mb/s', val, re.I)
+            if m:
+                speed_mbps = int(m.group(1))
+        elif s.startswith('Duplex:'):
+            duplex = s.split(':', 1)[1].strip().lower()
+        elif s.startswith('Auto-negotiation:'):
+            auto_neg = s.split(':', 1)[1].strip().lower() == 'on'
+        elif s.startswith('Link detected:'):
+            link_detected = s.split(':', 1)[1].strip().lower() == 'yes'
+        elif s.lower().startswith(('master-slave status:', 'master-slave:')):
+            master_slave = s.split(':', 1)[1].strip()
+        elif s.startswith('MDI-X:') and not master_slave:
+            master_slave = s.split(':', 1)[1].strip()
+
+    adv_speeds = {_mode_speed_mbps(m) for m in advertised if _mode_speed_mbps(m) > 0}
+    partner_speeds = {_mode_speed_mbps(m) for m in partner if _mode_speed_mbps(m) > 0}
+    common_speeds = (adv_speeds & partner_speeds) if partner_speeds else adv_speeds
+    expected_max = max(common_speeds) if common_speeds else None
+
+    downshift_detected = False
+    downshift_reason = None
+    if link_detected and speed_mbps and expected_max and speed_mbps < expected_max:
+        downshift_detected = True
+        if expected_max >= 1000 and speed_mbps <= 100:
+            downshift_reason = (
+                f'Downshifted {expected_max}M -> {speed_mbps}M '
+                '(likely 2-pair / split-pair or damaged pair C/D)'
+            )
+        elif expected_max == 10000 and speed_mbps in (5000, 2500, 1000):
+            downshift_reason = (
+                f'Downshifted 10G -> {speed_mbps}M '
+                '(cable attenuation, alien crosstalk, or low SNR margin)'
+            )
+        else:
+            downshift_reason = f'Downshifted {expected_max}M -> {speed_mbps}M'
+
+    return {
+        'supported_link_modes': supported,
+        'advertised_link_modes': advertised,
+        'link_partner_advertised_link_modes': partner,
+        'expected_max_mbps': expected_max,
+        'speed_mbps': speed_mbps,
+        'duplex': duplex,
+        'auto_negotiation': auto_neg,
+        'link_detected': link_detected,
+        'master_slave': master_slave,
+        'downshift_detected': downshift_detected,
+        'downshift_reason': downshift_reason,
+    }
+
+
+def parse_ethtool_stats(text: str) -> dict:
+    raw = {}
+    for line in text.splitlines():
+        if ':' not in line or line.startswith('NIC statistics'):
+            continue
+        k, v = line.split(':', 1)
+        key = k.strip()
+        try:
+            raw[key] = int(v.strip())
+        except ValueError:
+            pass
+
+    def pick(*candidates):
+        for name in candidates:
+            if name in raw:
+                return raw[name]
+        for k, v in raw.items():
+            kl = k.lower()
+            for name in candidates:
+                if name in kl:
+                    return v
+        return 0
+
+    return {
+        'rx_crc_errors': pick('rx_crc_errors', 'rx_fcs_errors', 'rx_crc_err', 'crc_errors'),
+        'rx_frame_errors': pick('rx_frame_errors', 'rx_length_errors', 'rx_errors', 'rx_frame_err'),
+        'rx_symbol_errors': pick('rx_symbol_errors', 'rx_symbol_err', 'symbol_errors', 'pcs_err'),
+        'tx_carrier_errors': pick('tx_carrier_errors', 'tx_aborted_errors', 'tx_errors'),
+        'rx_align_errors': pick('rx_align_errors', 'rx_alignment_errors'),
+        'rx_missed_errors': pick('rx_missed_errors', 'rx_dropped'),
+        'raw': raw,
+    }
+
+
+def _supports_10g_c45(iface: str, driver: str, phy_driver: str, ethtool_info: dict | None = None) -> bool:
+    combined = (driver + ' ' + phy_driver).lower()
+    if any(tok in combined for tok in TEN_G_DRIVERS):
+        return True
+    if ethtool_info:
+        modes = ethtool_info.get('supported_link_modes', []) + ethtool_info.get('advertised_link_modes', [])
+        if any(_mode_speed_mbps(m) >= 10000 for m in modes):
+            return True
+    return False
+
+
+def _detect_phy_capabilities(driver: str, phy_driver_name: str, speed: int | None = None) -> tuple[bool, bool]:
+    """Conservatively detect (supports_cable_test, supports_tdr) from discrete phylib driver."""
+    phy = (phy_driver_name or '').strip().lower()
+    if phy in UNSUPPORTED_PHY_EXACT or phy.startswith('broadcom bcm54210'):
+        return False, False
+    # USB/PCIe NICs without a discrete phydev driver (r8152, r8153, ax88179_178a, cdc_*) lack phylib cable-test.
+    drv = (driver or '').strip().lower()
+    if not phy and (drv in ('r8152', 'r8153', 'ax88179_178a') or drv.startswith('cdc_')):
+        return False, False
+    supports_cable = any(phy.startswith(prefix) or prefix in phy for prefix in CABLE_TEST_PHY_PREFIXES)
+    supports_tdr = any(phy.startswith(prefix) or prefix in phy for prefix in TDR_PHY_PREFIXES)
+    return supports_cable, supports_tdr
+
+
+def list_ports(sys_net: Path = SYS_NET, run_fn=_run, ssh_ip: str | None = None) -> dict:
+    ssh_ips, ssh_ifaces = _ssh_endpoints(run_fn=run_fn, ssh_ip=ssh_ip)
+    addrs = _ip_addresses(run_fn=run_fn)
+    default_ifaces = _default_route_ifaces(run_fn=run_fn)
+    ports = []
+    if sys_net.is_dir():
+        for dev in sorted(sys_net.iterdir(), key=lambda p: p.name):
+            if not _is_wired_candidate(dev):
+                continue
+            iface = dev.name
+            driver = _driver_name(dev, iface, run_fn=run_fn)
+            phy_driver = _phy_driver_name(dev)
+            mac = _read_text(dev / 'address')
+            operstate = _read_text(dev / 'operstate', 'unknown')
+            carrier_txt = _read_text(dev / 'carrier')
+            carrier = carrier_txt == '1' if carrier_txt in ('0', '1') else (operstate == 'up')
+            speed_txt = _read_text(dev / 'speed')
+            try:
+                speed_mbps = int(speed_txt) if speed_txt and int(speed_txt) > 0 else None
+            except ValueError:
+                speed_mbps = None
+            duplex = _read_text(dev / 'duplex') or None
+
+            et_res = run_fn(['ethtool', iface], timeout=5)
+            et_info = parse_ethtool(et_res.stdout) if et_res.returncode == 0 else None
+            if et_info and speed_mbps is None:
+                speed_mbps = et_info.get('speed_mbps')
+            if et_info and duplex is None:
+                duplex = et_info.get('duplex')
+
+            if_addrs = addrs.get(iface, {'ipv4': [], 'ipv6': []})
+            plain_ips = {a.split('/', 1)[0] for a in if_addrs['ipv4'] + if_addrs['ipv6']}
+            owns_ssh = iface in ssh_ifaces or bool(ssh_ips & plain_ips)
+
+            master_link = dev / 'master'
+            tap_master = os.path.basename(os.readlink(master_link)) if master_link.is_symlink() else None
+            tap_member = bool(tap_master and tap_master.startswith('wc-tap'))
+
+            supports_cable, supports_tdr = _detect_phy_capabilities(driver, phy_driver, speed_mbps)
+            ports.append({
+                'iface': iface,
+                'driver': driver,
+                'phy_driver': phy_driver,
+                'mac': mac,
+                'carrier': carrier,
+                'operstate': operstate,
+                'speed_mbps': speed_mbps,
+                'duplex': duplex,
+                'ipv4': if_addrs['ipv4'],
+                'ipv6': if_addrs['ipv6'],
+                'owns_ssh_link': owns_ssh,
+                'owns_default_route': iface in default_ifaces,
+                'tap_member': tap_member,
+                'tap_master': tap_master,
+                'supports_cable_test': supports_cable,
+                'supports_tdr': supports_tdr,
+                'supports_clause45_10g': _supports_10g_c45(iface, driver, phy_driver, et_info),
+            })
+    return {'ok': True, 'ports': ports}
+
+
+def read_c45_reg(iface: str, prtad: int, devad: int, reg: int, sock_fn=None) -> int | None:
+    """Read an IEEE 802.3 Clause 45 MMD register via SIOCGMIIREG ioctl."""
+    phy_id = MDIO_PHY_ID_C45 | ((prtad & 0x1F) << 5) | (devad & 0x1F)
+    if sock_fn is not None:
+        return sock_fn(iface, phy_id, reg)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        ifreq = bytearray(struct.pack('16sHHHH16x', iface.encode('ascii')[:15], phy_id, reg & 0xFFFF, 0, 0))
+        fcntl.ioctl(s.fileno(), SIOCGMIIREG, ifreq)
+        _, _, _, _, val_out = struct.unpack('16sHHHH', ifreq[:24])
+        return val_out
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def read_phy_addr(iface: str) -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        ifreq = bytearray(struct.pack('16sHHHH16x', iface.encode('ascii')[:15], 0, 0, 0, 0))
+        fcntl.ioctl(s.fileno(), SIOCGMIIPHY, ifreq)
+        _, phy_id, _, _, _ = struct.unpack('16sHHHH', ifreq[:24])
+        return phy_id & 0x1F
+    except OSError:
+        return 0
+    finally:
+        s.close()
+
+
+def decode_c45_snr_01db(raw_val: int) -> float | None:
+    """Decode Clause 45 1.133..1.136 SNR operating margin in 0.1 dB units."""
+    if raw_val is None or raw_val in (0xFFFF, 0x7FFF, 0x8000):
+        return None
+    signed = ctypes.c_int16(raw_val).value
+    # Standard IEEE 802.3 Clause 45 1.133..1.136 encodes signed 0.1 dB margin.
+    # Some PHYs encode signed 8-bit 0.1 dB in low byte with valid bit 0x8000.
+    if abs(signed) > 500:
+        low_signed = ctypes.c_int8(raw_val & 0xFF).value
+        return round(low_signed * 0.1, 1)
+    return round(signed * 0.1, 1)
+
+
+def read_clause45_10g_snr(iface: str, speed_mbps: int | None, prtad: int | None = None,
+                          reg_reader=read_c45_reg, run_fn=_run) -> dict:
+    if prtad is None:
+        prtad = read_phy_addr(iface)
+    status_val = reg_reader(iface, prtad, C45_MMD_PMA_PMD, C45_REG_10G_SNR_STATUS)
+    pairs_db = {}
+    for label, reg in zip(('pair_a', 'pair_b', 'pair_c', 'pair_d'), C45_REG_10G_SNR_PAIRS):
+        val = reg_reader(iface, prtad, C45_MMD_PMA_PMD, reg)
+        db = decode_c45_snr_01db(val)
+        if db is not None:
+            pairs_db[label] = db
+
+    if not pairs_db:
+        mse_res = run_fn(['ethtool', '--show-mse', iface], timeout=5)
+        if mse_res.returncode == 0 and mse_res.stdout:
+            for idx, m in enumerate(re.finditer(r'(-?\d+(?:\.\d+)?)\s*dB', mse_res.stdout, re.I)):
+                if idx < 4:
+                    pairs_db[f'pair_{chr(ord("a") + idx)}'] = float(m.group(1))
+
+    if not pairs_db:
+        return {
+            'supported': status_val not in (None, 0xFFFF),
+            'status_reg': None if status_val == 0xFFFF else status_val,
+            'pairs_db': pairs_db,
+            'min_margin_db': None,
+            'grade': 'fail' if (speed_mbps is not None and speed_mbps < 10000) else 'unavailable',
+        }
+
+    min_db = min(pairs_db.values())
+    if speed_mbps is not None and speed_mbps < 10000:
+        grade = 'fail'
+    elif min_db >= 6.0:
+        grade = 'pass'
+    elif min_db >= 2.0:
+        grade = 'warn'
+    else:
+        grade = 'fail'
+
+    return {
+        'supported': True,
+        'status_reg': status_val,
+        'pairs_db': pairs_db,
+        'min_margin_db': min_db,
+        'grade': grade,
+    }
+
+
+def _parse_lldp_tlv_packet(frame: bytes) -> dict | None:
+    """Safely parse raw Ethernet LLDP (0x88cc) or CDP (SNAP 0x2000) frame."""
+    if len(frame) < 14:
+        return None
+    ethertype = struct.unpack_from('!H', frame, 12)[0]
+    if ethertype == 0x8100 and len(frame) >= 18:
+        ethertype = struct.unpack_from('!H', frame, 16)[0]
+        offset = 18
+    else:
+        offset = 14
+
+    if ethertype == 0x88CC:
+        info = {'protocol': 'lldp', 'switch_name': None, 'port_id': None, 'port_desc': None, 'vlan_id': None, 'poe_watts': None}
+        pos = offset
+        while pos + 2 <= len(frame):
+            hdr = struct.unpack_from('!H', frame, pos)[0]
+            tlv_type = (hdr >> 9) & 0x7F
+            tlv_len = hdr & 0x1FF
+            pos += 2
+            if tlv_type == 0:
+                break
+            if pos + tlv_len > len(frame):
+                break
+            val = frame[pos:pos + tlv_len]
+            pos += tlv_len
+            if tlv_type == 2 and len(val) > 1:
+                info['port_id'] = val[1:].decode('utf-8', errors='replace').strip('\x00')
+            elif tlv_type == 4 and val:
+                info['port_desc'] = val.decode('utf-8', errors='replace').strip('\x00')
+            elif tlv_type == 5 and val:
+                info['switch_name'] = val.decode('utf-8', errors='replace').strip('\x00')
+            elif tlv_type == 127 and len(val) >= 4:
+                oui = val[:3]
+                subtype = val[3]
+                if oui == b'\x00\x80\xc2' and subtype == 1 and len(val) >= 6:
+                    info['vlan_id'] = struct.unpack_from('!H', val, 4)[0]
+                elif oui == b'\x00\x12\x0f' and subtype == 2 and len(val) >= 12:
+                    # IEEE 802.3at/bt Power via MDI TLV: PD req at bytes 8..9, PSE alloc at bytes 10..11 (0.1W)
+                    pse_alloc = struct.unpack_from('!H', val, 10)[0]
+                    pd_req = struct.unpack_from('!H', val, 8)[0]
+                    power_01w = pse_alloc if 0 < pse_alloc < 2000 else pd_req
+                    if 0 < power_01w < 2000:
+                        info['poe_watts'] = round(power_01w * 0.1, 1)
+                elif oui == b'\x00\x12\xbb' and subtype == 4 and len(val) >= 7:
+                    power_01w = struct.unpack_from('!H', val, 5)[0]
+                    if 0 < power_01w < 2000:
+                        info['poe_watts'] = round(power_01w * 0.1, 1)
+        return info
+
+    # CDP: 802.3 length <= 1500 followed by LLC/SNAP aa:aa:03 00:00:0c 20:00
+    if len(frame) >= offset + 12 and frame[offset:offset + 8] == b'\xaa\xaa\x03\x00\x00\x0c\x20\x00':
+        info = {'protocol': 'cdp', 'switch_name': None, 'port_id': None, 'port_desc': None, 'vlan_id': None, 'poe_watts': None}
+        pos = offset + 12  # skip 4-byte CDP header (ver, ttl, checksum)
+        while pos + 4 <= len(frame):
+            t_type, t_len = struct.unpack_from('!HH', frame, pos)
+            if t_len < 4 or pos + t_len > len(frame):
+                break
+            val = frame[pos + 4:pos + t_len]
+            pos += t_len
+            if t_type == 0x0001:
+                info['switch_name'] = val.decode('utf-8', errors='replace').strip('\x00')
+            elif t_type == 0x0003:
+                info['port_id'] = val.decode('utf-8', errors='replace').strip('\x00')
+            elif t_type == 0x000A and len(val) >= 2:
+                info['vlan_id'] = struct.unpack_from('!H', val, 0)[0]
+            elif t_type in (0x0010, 0x001A) and len(val) >= 4:
+                mw = struct.unpack_from('!I', val, 0)[0]
+                if 0 < mw < 200000:
+                    info['poe_watts'] = round(mw / 1000.0, 1)
+        return info
+    return None
+
+
+def _parse_tcpdump_hex_packets(output: str) -> list[bytes]:
+    packets = []
+    current = bytearray()
+    for line in output.splitlines():
+        m = re.match(r'^\s*0x[0-9a-fA-F]+:\s+([0-9a-fA-F ]+)', line)
+        if m:
+            hex_part = m.group(1).replace(' ', '')
+            try:
+                current.extend(bytes.fromhex(hex_part))
+            except ValueError:
+                pass
+        else:
+            if current:
+                packets.append(bytes(current))
+                current = bytearray()
+    if current:
+        packets.append(bytes(current))
+    return packets
+
+
+def discover_lldp_cdp(iface: str, wait_secs: float = 3.0, run_fn=_run) -> list[dict]:
+    neighbors = []
+    if shutil.which('lldpcli') is not None:
+        res = run_fn(['lldpcli', '-f', 'json', 'show', 'neighbors', 'ports', iface], timeout=5)
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                data = json.loads(res.stdout)
+                lldp = data.get('lldp', {})
+                ifaces = lldp.get('interface', [])
+                if isinstance(ifaces, dict):
+                    ifaces = [ifaces]
+                for item in ifaces:
+                    body = item.get(iface, item)
+                    chassis = body.get('chassis', {})
+                    if isinstance(chassis, dict) and len(chassis) == 1 and not any(k in chassis for k in ('id', 'descr')):
+                        cname, cbody = next(iter(chassis.items()))
+                    else:
+                        cname, cbody = chassis.get('name'), chassis
+                    port = body.get('port', {})
+                    vlan = body.get('vlan', {})
+                    if isinstance(vlan, list):
+                        vlan = vlan[0] if vlan else {}
+                    power = body.get('power') or (body.get('lldp-med', {}) or {}).get('power', {})
+                    neighbors.append({
+                        'protocol': 'lldp',
+                        'switch_name': cname,
+                        'port_id': port.get('id', {}).get('value') if isinstance(port.get('id'), dict) else port.get('id'),
+                        'port_desc': port.get('descr'),
+                        'vlan_id': vlan.get('vlan-id') if isinstance(vlan, dict) else None,
+                        'poe_watts': power.get('power-allocated') if isinstance(power, dict) else None,
+                    })
+            except ValueError:
+                pass
+    if not neighbors and wait_secs > 0 and shutil.which('tcpdump') is not None:
+        cmd = ['timeout', str(max(1, int(round(wait_secs)))),
+               'tcpdump', '-i', iface, '-nn', '-e', '-xx', '-s', '512', '-c', '2',
+               'ether proto 0x88cc or (ether[20:2] == 0x2000)']
+        res = run_fn(cmd, timeout=max(3, int(wait_secs) + 3))
+        for pkt in _parse_tcpdump_hex_packets(res.stdout):
+            parsed = _parse_lldp_tlv_packet(pkt)
+            if parsed:
+                neighbors.append(parsed)
+    return neighbors
+
+
+def inspect_port(iface: str, lldp_wait_secs: float = 3.0, sys_net: Path = SYS_NET,
+                 run_fn=_run, reg_reader=read_c45_reg) -> dict:
+    if not _valid_iface(iface, sys_net=sys_net):
+        return {'ok': False, 'error': f'Unknown network interface: {iface}'}
+    dev = sys_net / iface
+    driver = _driver_name(dev, iface, run_fn=run_fn)
+    phy_driver = _phy_driver_name(dev)
+
+    et_res = run_fn(['ethtool', iface], timeout=5)
+    if et_res.returncode != 0:
+        return {'ok': False, 'error': f'ethtool failed for {iface}: {(et_res.stderr or et_res.stdout).strip()}'}
+    link = parse_ethtool(et_res.stdout)
+
+    eee_res = run_fn(['ethtool', '--show-eee', iface], timeout=5)
+    eee = {}
+    if eee_res.returncode == 0:
+        for line in eee_res.stdout.splitlines():
+            if 'EEE status:' in line:
+                eee['status'] = line.split(':', 1)[1].strip()
+            elif 'Tx LPI:' in line:
+                eee['tx_lpi'] = line.split(':', 1)[1].strip()
+
+    stats_res = run_fn(['ethtool', '-S', iface], timeout=5)
+    stats = parse_ethtool_stats(stats_res.stdout) if stats_res.returncode == 0 else {}
+
+    phy_stats_res = run_fn(['ethtool', '--phy-statistics', iface], timeout=5)
+    phy_stats = parse_ethtool_stats(phy_stats_res.stdout)['raw'] if phy_stats_res.returncode == 0 else {}
+
+    neighbors = discover_lldp_cdp(iface, wait_secs=lldp_wait_secs, run_fn=run_fn)
+
+    c45_snr = None
+    if _supports_10g_c45(iface, driver, phy_driver, link) or link.get('speed_mbps') == 10000:
+        c45_snr = read_clause45_10g_snr(iface, link.get('speed_mbps'), reg_reader=reg_reader, run_fn=run_fn)
+
+    return {
+        'ok': True,
+        'iface': iface,
+        'driver': driver,
+        'phy_driver': phy_driver,
+        'link': link,
+        'eee': eee,
+        'stats': stats,
+        'phy_stats': phy_stats,
+        'neighbors': neighbors,
+        'clause45_10g_snr': c45_snr,
+    }
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n')
+    os.replace(tmp, path)
+
+
+def parse_cable_test_output(text: str) -> dict:
+    pairs = {}
+    fault_distance_m = {}
+    cur_pair = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        m_pair = re.search(r'Pair\s+([A-D])\b[:\s]*(.*)', line, re.I)
+        if m_pair:
+            cur_pair = f'pair_{m_pair.group(1).lower()}'
+            rest = m_pair.group(2).strip().lower()
+            if 'open' in rest:
+                pairs[cur_pair] = 'open'
+            elif 'cross' in rest and 'short' in rest:
+                pairs[cur_pair] = 'cross_short'
+            elif 'short' in rest:
+                pairs[cur_pair] = 'short'
+            elif 'impedance' in rest or 'mismatch' in rest:
+                pairs[cur_pair] = 'impedance_mismatch'
+            elif 'ok' in rest or 'normal' in rest:
+                pairs[cur_pair] = 'ok'
+            elif rest:
+                pairs[cur_pair] = rest
+            m_dist = re.search(r'(\d+(?:\.\d+)?)\s*m\b', rest)
+            if m_dist:
+                fault_distance_m[cur_pair] = float(m_dist.group(1))
+            continue
+        m_dist_only = re.search(r'Distance to Fault:\s*(\d+(?:\.\d+)?)\s*m', line, re.I)
+        if m_dist_only and cur_pair:
+            fault_distance_m[cur_pair] = float(m_dist_only.group(1))
+    return {'pairs': pairs, 'fault_distance_m': fault_distance_m}
+
+
+def _is_not_supported(res) -> bool:
+    combined = ((res.stderr or '') + '\n' + (res.stdout or '')).lower()
+    return 'operation not supported' in combined or 'not supported' in combined or 'eopnotsupp' in combined
+
+
+def _execute_cable_test_worker(iface: str, use_tdr: bool, status_path: Path,
+                               sys_net: Path = SYS_NET, run_fn=_run, carrier_timeout: float = 15.0) -> dict:
+    started = time.time()
+    cmd = ['ethtool', '--cable-test-tdr' if use_tdr else '--cable-test', iface]
+    res = run_fn(cmd, timeout=30)
+    used_tdr = use_tdr
+    if res.returncode != 0 and use_tdr:
+        # Automatically retry standard cable-test when TDR is unsupported by PHY/driver.
+        fallback = run_fn(['ethtool', '--cable-test', iface], timeout=30)
+        res = fallback
+        used_tdr = False
+
+    if res.returncode != 0:
+        if _is_not_supported(res):
+            result = {
+                'ok': True,
+                'iface': iface,
+                'status': 'unsupported',
+                'tdr': False,
+                'started_at': started,
+                'completed_at': time.time(),
+                'carrier_recovered': True,
+                'error': f'Kernel driver does not support cable testing for {iface} (Operation not supported)',
+            }
+            _atomic_write_json(status_path, result)
+            return result
+        result = {
+            'ok': False,
+            'iface': iface,
+            'status': 'failed',
+            'tdr': used_tdr,
+            'started_at': started,
+            'completed_at': time.time(),
+            'error': (res.stderr or res.stdout).strip() or f'ethtool cable-test failed (exit {res.returncode})',
+        }
+        _atomic_write_json(status_path, result)
+        return result
+
+    parsed = parse_cable_test_output(res.stdout)
+    deadline = time.monotonic() + carrier_timeout
+    recovered = False
+    while time.monotonic() <= deadline:
+        if _read_text(sys_net / iface / 'carrier') == '1':
+            recovered = True
+            break
+        if carrier_timeout <= 0 or time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
+
+    result = {
+        'ok': True,
+        'iface': iface,
+        'status': 'completed',
+        'tdr': used_tdr,
+        'started_at': started,
+        'completed_at': time.time(),
+        'pairs': parsed['pairs'],
+        'fault_distance_m': parsed['fault_distance_m'],
+        'carrier_recovered': recovered,
+        'recovery_seconds': round(time.time() - started, 2),
+        'raw_output': res.stdout.strip(),
+    }
+    _atomic_write_json(status_path, result)
+    return result
+
+
+def cable_test(iface: str, use_tdr: bool = False, detach: bool = False,
+               sys_net: Path = SYS_NET, run_dir: Path = RUN_DIR, run_fn=_run) -> dict:
+    if not _valid_iface(iface, sys_net=sys_net):
+        return {'ok': False, 'error': f'Unknown network interface: {iface}'}
+    status_path = run_dir / f'port-test-{iface}.json'
+    initial = {
+        'ok': True,
+        'iface': iface,
+        'status': 'running',
+        'tdr': use_tdr,
+        'started_at': time.time(),
+        'status_file': str(status_path),
+    }
+    _atomic_write_json(status_path, initial)
+    if not detach:
+        return _execute_cable_test_worker(iface, use_tdr, status_path, sys_net=sys_net, run_fn=run_fn)
+
+    pid = os.fork()
+    if pid > 0:
+        os.waitpid(pid, 0)
+        return initial
+    os.setsid()
+    pid2 = os.fork()
+    if pid2 > 0:
+        os._exit(0)
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+    if devnull > 2:
+        os.close(devnull)
+    try:
+        _execute_cable_test_worker(iface, use_tdr, status_path, sys_net=sys_net, run_fn=run_fn)
+    finally:
+        os._exit(0)
+
+
+def cable_test_status(iface: str, run_dir: Path | None = None) -> dict:
+    if run_dir is None:
+        run_dir = RUN_DIR
+    if not iface or not re.fullmatch(r'[A-Za-z0-9._:-]{1,32}', iface):
+        return {'ok': False, 'error': f'Invalid interface name: {iface}'}
+    status_path = run_dir / f'port-test-{iface}.json'
+    if not status_path.is_file():
+        return {'ok': False, 'iface': iface, 'status': 'not_found', 'status_file': str(status_path)}
+    data = json.loads(status_path.read_text())
+    if data.get('status') == 'unsupported':
+        data['ok'] = True
+    return data
+
+
+def soak_test(iface: str, target: str, duration: int = 15, port: int = 5201,
+              sys_net: Path = SYS_NET, run_fn=_run, reg_reader=read_c45_reg) -> dict:
+    if not _valid_iface(iface, sys_net=sys_net):
+        return {'ok': False, 'error': f'Unknown network interface: {iface}'}
+    if not re.fullmatch(r'[A-Za-z0-9.:_-]{1,253}', target):
+        return {'ok': False, 'error': f'Invalid soak target host: {target}'}
+
+    before_res = run_fn(['ethtool', '-S', iface], timeout=5)
+    before_stats = parse_ethtool_stats(before_res.stdout) if before_res.returncode == 0 else {}
+    et_res = run_fn(['ethtool', iface], timeout=5)
+    et_info = parse_ethtool(et_res.stdout) if et_res.returncode == 0 else {}
+    speed_mbps = et_info.get('speed_mbps')
+    driver = _driver_name(sys_net / iface, iface, run_fn=run_fn)
+    phy_driver = _phy_driver_name(sys_net / iface)
+    is_10g = _supports_10g_c45(iface, driver, phy_driver, et_info) or speed_mbps == 10000
+    snr_before = read_clause45_10g_snr(iface, speed_mbps, reg_reader=reg_reader, run_fn=run_fn) if is_10g else None
+
+    tool = 'iperf3'
+    res = run_fn(['iperf3', '-c', target, '-p', str(port), '-P', '4', '-t', str(duration), '--bidir', '-J'],
+                 timeout=duration + 30)
+    tx_mbps = 0.0
+    rx_mbps = 0.0
+    tool_error = None
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            data = json.loads(res.stdout)
+            end = data.get('end', {})
+            tx_bps = (end.get('sum_sent') or {}).get('bits_per_second', 0.0)
+            rx_bps = (end.get('sum_received') or {}).get('bits_per_second', 0.0)
+            # In --bidir mode iperf3 may expose sum_sent_bidir_reverse / sum_received_bidir_reverse
+            if not rx_bps and end.get('sum_received_bidir_reverse'):
+                rx_bps = end['sum_received_bidir_reverse'].get('bits_per_second', 0.0)
+            tx_mbps = round(tx_bps / 1e6, 2)
+            rx_mbps = round(rx_bps / 1e6, 2)
+        except ValueError:
+            tool_error = 'failed to parse iperf3 JSON output'
+    else:
+        if shutil.which('xfr') is not None:
+            tool = 'xfr'
+            xres = run_fn(['xfr', target, '--port', str(port), '--time', str(duration), '--json'],
+                          timeout=duration + 30)
+            if xres.returncode == 0 and xres.stdout.strip():
+                try:
+                    xdata = json.loads(xres.stdout)
+                    tx_mbps = round(float(xdata.get('tx_mbps', 0.0)), 2)
+                    rx_mbps = round(float(xdata.get('rx_mbps', 0.0)), 2)
+                except (ValueError, TypeError):
+                    tool_error = 'failed to parse xfr JSON output'
+            else:
+                tool_error = (xres.stderr or xres.stdout).strip() or f'xfr failed (exit {xres.returncode})'
+        else:
+            tool_error = (res.stderr or res.stdout).strip() or f'iperf3 failed (exit {res.returncode})'
+
+    after_res = run_fn(['ethtool', '-S', iface], timeout=5)
+    after_stats = parse_ethtool_stats(after_res.stdout) if after_res.returncode == 0 else {}
+    snr_after = read_clause45_10g_snr(iface, speed_mbps, reg_reader=reg_reader, run_fn=run_fn) if is_10g else None
+
+    delta_crc = max(0, after_stats.get('rx_crc_errors', 0) - before_stats.get('rx_crc_errors', 0))
+    delta_sym = max(0, after_stats.get('rx_symbol_errors', 0) - before_stats.get('rx_symbol_errors', 0))
+    delta_frm = max(0, after_stats.get('rx_frame_errors', 0) - before_stats.get('rx_frame_errors', 0))
+
+    passed = (tool_error is None) and delta_crc == 0 and delta_sym == 0 and (tx_mbps > 0 or rx_mbps > 0)
+    return {
+        'ok': tool_error is None,
+        'iface': iface,
+        'target': target,
+        'duration_s': duration,
+        'tool': tool,
+        'tx_mbps': tx_mbps,
+        'rx_mbps': rx_mbps,
+        'delta_crc_errors': delta_crc,
+        'delta_symbol_errors': delta_sym,
+        'delta_frame_errors': delta_frm,
+        'snr_before': snr_before,
+        'snr_after': snr_after,
+        'verdict': 'pass' if passed else 'fail',
+        'error': tool_error,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('list', help='List wired Ethernet ports')
+    p_status = sub.add_parser('status', help='List wired Ethernet ports and status')
+    p_status.add_argument('--json', action='store_true')
+    p_inspect = sub.add_parser('inspect', help='Inspect link, downshift, errors, LLDP/CDP, and 10G C45 SNR')
+    p_inspect.add_argument('--iface', required=True)
+    p_inspect.add_argument('--lldp-wait-secs', type=float, default=3.0)
+
+    p_cable = sub.add_parser('cable-test', help='Run cable diagnostics (TDR when supported)')
+    p_cable.add_argument('--iface', required=True)
+    p_cable.add_argument('--tdr', action='store_true')
+    p_cable.add_argument('--detach', action='store_true')
+
+    p_cstatus = sub.add_parser('cable-test-status', help='Read detached cable test status')
+    p_cstatus.add_argument('--iface', required=True)
+
+    p_soak = sub.add_parser('soak', help='Run throughput soak with pre/post CRC/symbol error delta')
+    p_soak.add_argument('--iface', required=True)
+    p_soak.add_argument('--target', required=True)
+    p_soak.add_argument('--duration', type=int, default=15)
+    p_soak.add_argument('--port', type=int, default=5201)
+
+    args = parser.parse_args(argv)
+    if args.cmd in ('list', 'status'):
+        out = list_ports()
+    elif args.cmd == 'inspect':
+        out = inspect_port(args.iface, lldp_wait_secs=args.lldp_wait_secs)
+    elif args.cmd == 'cable-test':
+        out = cable_test(args.iface, use_tdr=args.tdr, detach=args.detach)
+    elif args.cmd == 'cable-test-status':
+        out = cable_test_status(args.iface)
+    elif args.cmd == 'soak':
+        out = soak_test(args.iface, args.target, duration=args.duration, port=args.port)
+    else:
+        out = {'ok': False, 'error': 'Unknown command'}
+    print(json.dumps(out, sort_keys=True))
+    return 0 if out.get('ok', False) else 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

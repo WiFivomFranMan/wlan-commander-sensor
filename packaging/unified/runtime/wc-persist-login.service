@@ -1,0 +1,8 @@
+[Unit]
+Description=Save sensor login credentials to persistent storage
+RequiresMountsFor=/data
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wc-persist-login
+UMask=0077

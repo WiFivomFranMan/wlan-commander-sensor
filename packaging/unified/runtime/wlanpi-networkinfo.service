@@ -1,0 +1,21 @@
+[Unit]
+Description=WLAN Commander wired neighbor inventory
+Wants=lldpd.service
+After=lldpd.service systemd-networkd.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_network_info.py daemon
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=wlanpi-networkinfo
+RuntimeDirectoryMode=0700
+UMask=0077
+# It reads what any device on the wire sends about itself, and writes only its runtime folder.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

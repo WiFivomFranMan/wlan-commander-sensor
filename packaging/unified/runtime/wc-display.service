@@ -1,0 +1,17 @@
+[Unit]
+Description=Prepare explicit WLAN Commander touch panel
+Requires=wc-board-setup.service wc-identity-setup.service
+After=wc-board-setup.service wc-identity-setup.service nginx.service
+RequiresMountsFor=/data
+ConditionPathExists=/data/settings/display.json
+
+[Service]
+Type=simple
+Environment=PYTHONPATH=/usr/local/lib/wc-unified
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_display_setup.py
+Restart=on-failure
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

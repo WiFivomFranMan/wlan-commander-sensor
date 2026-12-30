@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Turn on what the 40-pin header and the spare connectors of a board can do.
+
+  wc-header              list the functions, their pins and which are on
+  wc-header on NAME      turn one on now and at every start
+  wc-header off NAME     stop turning it on; the pins change at the next restart
+  wc-header apply        turn on the saved ones (wc-header.service, at start-up)
+
+A function is a device tree overlay in /usr/share/wc-header; its /metadata node says what it is,
+which board it is for and what it cannot share. The saved list is /data/settings/header, so an
+update keeps it.
+
+A function can stop the board, for example on pins that something else drives. `on` therefore saves
+only after the kernel took the overlay, and `apply` notes the name it is working on: a name still
+noted at the next start is the one that stopped the board, and it is turned off.
+
+The kernel reads the ports of the PCIe switch only once, while it starts. For fpc-pcie the UEFI
+loader therefore gives it another device tree. wc_tree in the start record asks for that: with "try"
+the loader uses it once and first writes "off"; `apply` makes that "on" when the board started.
+"""
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+OVERLAYS = Path('/usr/share/wc-header')
+TREE = Path('/proc/device-tree')
+CONFIGFS = Path('/sys/kernel/config/device-tree/overlays')
+DRIVER = Path('/sys/bus/platform/drivers/dwc3')
+DEVICES = Path('/sys/bus/platform/devices')
+SETTING = Path('/data/settings/header')
+TRYING = Path('/data/settings/header-trying')
+SETTLE_S = 3
+START_S = 2
+AT_START = ('fpc-pcie',)            # as in header_overlays.py
+BOOT = Path('/boot/firmware')
+LIBRARY = '/usr/local/lib/wc-unified'
+AB_LOCK = Path('/run/lock/wc-ab.lock')  # shared with wc_ab.py and wc_display.py
+# A USB controller reads its role only when its driver starts.
+RESTART = {'usb0-peripheral': 'a600000.usb', 'usb1-peripheral': 'a800000.usb'}
+
+
+class Refused(Exception):
+    pass
+
+
+def words(path, name):
+    result = subprocess.run(['fdtget', '-t', 's', str(path), '/metadata', name],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    return result.stdout.strip('\n')
+
+
+def functions():
+    """{name: (description, set of what it needs for itself)} for this board."""
+    board = set((TREE / 'compatible').read_bytes().decode().split('\0')) - {''}
+    found = {}
+    for path in sorted(OVERLAYS.glob('*.dtbo')):
+        if words(path, 'compatible') in board:
+            found[path.stem] = (words(path, 'description').replace('\n', ' '), set(words(path, 'exclusive').split()))
+    return found
+
+
+def saved():
+    try:
+        return [line for line in SETTING.read_text().split('\n') if line]
+    except FileNotFoundError:
+        return []
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + '.tmp')
+    with partial.open('w') as stream:
+        stream.write(text)
+        stream.flush()
+        os.fsync(stream.fileno())
+    partial.replace(path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def save(names):
+    write(SETTING, ''.join(name + '\n' for name in names))
+
+
+def choice(new=None):
+    """What the loader is asked to do, as (state, name), after writing a new one."""
+    if LIBRARY not in sys.path:
+        sys.path.insert(0, LIBRARY)
+    import wc_ab
+    if new:
+        AB_LOCK.parent.mkdir(parents=True, exist_ok=True)
+        with AB_LOCK.open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            disk = wc_ab.device_state()
+            wc_ab.write_environment(disk, {'wc_tree': ' '.join(new).strip()})
+            env = wc_ab.read_environment(disk)
+    else:
+        env = wc_ab.read_environment(wc_ab.device_state())
+    state, _, name = env.get('wc_tree', 'none').partition(' ')
+    return state, name
+
+
+def active(name):
+    if name in AT_START:
+        try:
+            return (TREE / 'wc,tree').read_bytes().rstrip(b'\0').decode() == name
+        except OSError:
+            return False
+    try:
+        return (CONFIGFS / ('wc-' + name) / 'status').read_text().strip() == 'applied'
+    except OSError:
+        return False
+
+
+def without_driver():
+    return {device.name for device in DEVICES.iterdir()
+            if (device / 'of_node').exists() and not (device / 'driver').exists()}
+
+
+def turn_on(name):
+    if active(name):
+        return
+    if not CONFIGFS.is_dir():
+        raise Refused('this kernel cannot change the header while it runs')
+    slot = CONFIGFS / ('wc-' + name)
+    before = without_driver()
+    slot.mkdir(exist_ok=True)
+    try:
+        (slot / 'dtbo').write_bytes((OVERLAYS / (name + '.dtbo')).read_bytes())
+    except OSError as error:
+        slot.rmdir()
+        raise Refused(f'the kernel refused {name}: {error.strerror}') from error
+    if not active(name):
+        slot.rmdir()
+        raise Refused('the kernel refused ' + name)
+    device = RESTART.get(name)
+    if device and (DRIVER / device).exists():
+        (DRIVER / 'unbind').write_text(device)
+        (DRIVER / 'bind').write_text(device)
+    # The kernel takes an overlay for a port that then does not start, for example because the
+    # board's firmware set it up as something else. No driver uses it, so it can be taken back.
+    end = time.monotonic() + START_S
+    while failed := without_driver() - before:
+        if time.monotonic() > end:
+            slot.rmdir()
+            raise Refused(f'{name} did not start; the kernel log says why: sudo dmesg | grep {min(failed)}')
+        time.sleep(0.1)
+
+
+def conflict(name, names, known):
+    for other in names:
+        if other != name and other in known and known[name][1] & known[other][1]:
+            return other
+    return None
+
+
+def on(name):
+    known, names = functions(), saved()
+    if name not in known:
+        raise Refused(f'this board has no {name}' if known else 'this board has no header functions')
+    other = conflict(name, names, known)
+    if other:
+        raise Refused(f'{name} and {other} use the same pins or port: turn {other} off and restart first')
+    # Turned off since the start, so its pins are still in use.
+    for overlay in CONFIGFS.glob('wc-*'):
+        other = conflict(name, [overlay.name[3:]], known)
+        if other:
+            raise Refused(f'{other} still has the pins or port until the next restart')
+    if name in AT_START:
+        if not list(BOOT.glob(f'*-{name}.dtb')):
+            raise Refused(f'this system has no device tree for {name}')
+        choice(('on' if active(name) else 'try', name))
+    else:
+        turn_on(name)
+    if name not in names:
+        save(names + [name])
+    print(f'{name} is on, now and after every restart.' if active(name) else f'{name} is on from the next restart.')
+
+
+def off(name):
+    names = saved()
+    if name not in names:
+        raise Refused(name + ' is not on')
+    if name in AT_START:
+        choice(('none', ''))
+    save([item for item in names if item != name])
+    print(f'{name} is off from the next restart.')
+
+
+def confirm(name, names):
+    """One the loader turned on, or not. False if it is off now."""
+    state = choice()
+    if active(name):
+        time.sleep(SETTLE_S)
+        if state != ('on', name):
+            choice(('on', name))
+        print(name + ' is on.')
+    elif state == ('off', name):
+        choice(('none', ''))
+        save([item for item in names if item != name])
+        print(f'the board did not start with {name} last time; it is off now.', file=sys.stderr)
+        return False
+    elif not list(BOOT.glob(f'*-{name}.dtb')):
+        print(f'this system has no device tree for {name}; left off.', file=sys.stderr)
+        return False
+    elif state != ('try', name):
+        choice(('try', name))
+        print(f'{name} is on from the next restart.')
+    return True
+
+
+def apply():
+    names = saved()
+    if TRYING.exists():
+        blamed = TRYING.read_text().strip()
+        if blamed in names:
+            names.remove(blamed)
+            save(names)
+            print(f'{blamed} was being turned on when the board stopped last time; it is off now.', file=sys.stderr)
+        TRYING.unlink()
+    known, failed = functions(), False
+    for index, name in enumerate(names):
+        if name not in known or conflict(name, names[:index], known):
+            print(f'{name} is not possible on this board; left off.', file=sys.stderr)
+            failed = True
+            continue
+        if name in AT_START:
+            failed |= not confirm(name, saved())
+            continue
+        write(TRYING, name + '\n')
+        try:
+            turn_on(name)
+            time.sleep(SETTLE_S)
+            print(name + ' is on.')
+        except Refused as error:
+            print(error, file=sys.stderr)
+            failed = True
+        TRYING.unlink()
+    return 1 if failed else 0
+
+
+def show():
+    known, names = functions(), saved()
+    if not known:
+        print('This board has no header functions.')
+        return
+    for name, (description, _) in known.items():
+        state = 'on' if active(name) else 'off'
+        if (state == 'on') != (name in names):
+            state += ', ' + ('off' if state == 'on' else 'on') + ' after a restart'
+        print(f'{name:16} {state:26} {description}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('action', nargs='?', default='list', choices=('list', 'on', 'off', 'apply'))
+    parser.add_argument('name', nargs='?')
+    args = parser.parse_args()
+    if (args.action in ('on', 'off')) != (args.name is not None):
+        parser.error('on and off need the name of one function')
+    if os.geteuid():
+        parser.error('run this with sudo')
+    try:
+        if args.action == 'apply':
+            return apply()
+        {'list': show, 'on': lambda: on(args.name), 'off': lambda: off(args.name)}[args.action]()
+    except Refused as error:
+        print('wc-header: ' + str(error), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

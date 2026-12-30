@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep the kernel's last words of a start that crashed
+ConditionKernelCommandLine=reserve_mem=1M:4096:wcoops
+RequiresMountsFor=/data/wlan-commander
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wc-crash-log
+
+[Install]
+WantedBy=multi-user.target

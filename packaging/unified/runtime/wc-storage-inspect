@@ -1,0 +1,10 @@
+#!/usr/bin/python3
+"""Read-only assessment of this sensor's boot storage. No target/write options."""
+import argparse
+import json
+import sys
+sys.path.insert(0, '/usr/local/lib/wc-unified')
+import wc_storage_inspection
+
+argparse.ArgumentParser(description=__doc__).parse_args()
+print(json.dumps(wc_storage_inspection.inspect(), sort_keys=True))

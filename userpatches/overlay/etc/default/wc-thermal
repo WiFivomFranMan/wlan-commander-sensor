@@ -1,0 +1,15 @@
+# BE200 power-budget governor, read by wc-thermal.service (EnvironmentFile).
+# The governor writes only the iwlwifi cooling device's cur_state, which is the
+# card's own cTDP budget (0 = full, 19 = 150 mW). It steps the budget down while
+# the BE200 reports >= WIFI_THROTTLE_HIGH_MC, eases it back one state per 30 s between
+# the thresholds, and steps back up one per 15 s below WIFI_THROTTLE_LOW_MC.
+# Transmit is the only workload that needs it; scan and capture never reach 75 C.
+# Set WIFI_THROTTLE=off to measure a case or fan without it.
+WIFI_THROTTLE=on
+WIFI_THROTTLE_HIGH_MC=75000
+WIFI_THROTTLE_LOW_MC=68000
+WIFI_THROTTLE_MAX_STATE=15
+# First rung: cap the managed interface's TX power (mBm) while the ladder is engaged.
+# 1600 = 16 dBm took 3 C off a transmit peak at no throughput cost near the AP; at range it
+# costs MCS before the budget would. 0 disables the rung. Restored to auto on release.
+WIFI_THROTTLE_TXPOWER_MBM=1600

@@ -1,0 +1,31 @@
+#!/usr/bin/python3
+"""Bind only a verified Pro OLED or explicitly configured Pi 4 R4 display."""
+from pathlib import Path
+import subprocess
+
+board = Path('/run/wc-board/board').read_text().strip()
+if board == 'wlanpi-pro':
+    if Path('/proc/device-tree/wc,carrier').read_bytes().rstrip(b'\0') != b'wlanpi-pro':
+        raise SystemExit('Pro device tree required')
+    expected = b'solomon,ssd1351'
+elif board == 'raspberry-pi-4' and Path('/run/wc-board/r4-panel').exists():
+    if b'raspberrypi,4-model-b' not in Path('/proc/device-tree/compatible').read_bytes().split(b'\0'):
+        raise SystemExit('Pi 4 device tree required')
+    expected = b'wlan-commander,r4-st7735'
+else:
+    raise SystemExit('verified display profile required')
+subprocess.run(['modprobe', 'spidev'], check=True)
+count = 0
+for device in Path('/sys/bus/spi/devices').glob('spi*.*'):
+    compatible = device / 'of_node/compatible'
+    if not compatible.exists() or expected not in compatible.read_bytes().split(b'\0'):
+        continue
+    driver = device / 'driver'
+    if driver.exists() and driver.resolve().name != 'spidev':
+        raise SystemExit('Display is already owned by another driver')
+    (device / 'driver_override').write_text('spidev\n')
+    if not driver.exists():
+        Path('/sys/bus/spi/drivers/spidev/bind').write_text(device.name + '\n')
+    count += 1
+if count != 1:
+    raise SystemExit('expected exactly one configured display')

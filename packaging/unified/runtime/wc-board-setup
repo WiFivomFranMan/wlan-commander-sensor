@@ -1,0 +1,162 @@
+#!/usr/bin/python3
+"""Identify the hardware, initialize persistent SSH keys, and publish its profile."""
+import hashlib
+import os
+from pathlib import Path
+import pwd
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, '/usr/local/lib/wc-unified')
+import contract
+import board_profile
+import wc_management
+import wc_slate7pro
+
+runtime = Path('/run/wc-board')
+runtime.mkdir(mode=0o755, exist_ok=True)
+settled = subprocess.run(['udevadm', 'settle', '--timeout=20']).returncode == 0
+compatibles = Path('/proc/device-tree/compatible').read_bytes().decode().strip('\0').split('\0')
+if not settled:
+    # A Wi-Fi card that hangs while its driver starts it must not cost the owner SSH and the web page.
+    # Only a CM4 needs the devices here: the carrier it sits on is known by them. Its next run tries again.
+    print('wc-board-setup: some devices did not finish starting', file=sys.stderr)
+    if 'raspberrypi,4-compute-module' in compatibles:
+        sys.exit(1)
+product = None
+pro_gauge = board_profile.pro_identity()
+if 'raspberrypi,4-compute-module' in compatibles:
+    info = Path('/home/.device-info')
+    info.mkdir(parents=True, exist_ok=True)
+    (info / 'productid').unlink(missing_ok=True)
+    result = subprocess.run(['/usr/local/sbin/wc-go-device-info.sh'])
+    if result.returncode == 0 and (info / 'productid').exists():
+        product = (info / 'productid').read_text().strip()
+try:
+    model = contract.board_from_identity(compatibles, product, pro_gauge, experimental_slate=wc_slate7pro.installed(),
+                                         carrier=board_profile.carrier())
+except ValueError:
+    model = 'unknown'
+(runtime / 'board').write_text(model + '\n')
+if product == '14' and model == 'wlanpi-go':
+    (runtime / 'productid').write_text('14\n')
+try:
+    if board_profile.bootstrap(model):
+        sys.exit(0)
+except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    # Keep SSH/USB available for recovery, but block tools and writes.
+    (runtime / 'error').write_text(str(error) + '\n')
+    (runtime / 'productid').unlink(missing_ok=True)
+    model = 'unknown'
+    (runtime / 'board').write_text('unknown\n')
+if model in wc_management.DRIVERS:
+    wc_management.MARKER.write_text(wc_management.DRIVERS[model] + '\n')
+else:
+    wc_management.MARKER.unlink(missing_ok=True)
+if model == 'wlanpi-pro':
+    (runtime / 'pro').touch()
+    (runtime / 'panel').touch()
+if model == 'raspberry-pi-4':
+    panel = Path('/data/settings/panel')
+    if panel.exists() and panel.read_text().strip() == 'waveshare-1.44-st7735':
+        (runtime / 'r4-panel').touch()
+        (runtime / 'panel').touch()
+display_model = {'glinet-gl-be10000': 'WLAN Commander Slate 7 Pro (development)', 'raspberry-pi-4': 'WLAN Pi R4', 'wlanpi-pro': 'WLAN Pi Pro', 'wlanpi-go': 'WLAN Pi Go',
+                 'raspberry-pi-5': 'WLAN Commander Pi 5', 'nanopi-zero2': 'WLAN Commander NanoPi Zero2',
+                 'radxa-cubie-a7z': 'WLAN Commander Cubie A7Z', 'radxa-cubie-a7s': 'WLAN Commander Cubie A7S',
+                 'radxa-dragon-q8b': 'WLAN Commander Dragon Q8B',
+                 'raspberry-pi-cm4': 'WLAN Commander CM4'}
+Path('/etc/wlanpi-model').write_text(display_model.get(model, 'Unknown platform') + '\n')
+if model == 'nanopi-zero2':
+    (runtime / 'nanopi').touch()
+    policies = []
+    deadline = time.monotonic() + 10
+    while not policies and time.monotonic() < deadline:
+        policies = list(Path('/sys/devices/system/cpu/cpufreq').glob('policy*'))
+        if not policies:
+            time.sleep(0.1)
+    if not policies:
+        sys.exit('NanoPi CPU frequency policy is unavailable')
+    for policy in policies:
+        available = policy / 'scaling_available_frequencies'
+        ceiling = 1800000
+        if available.exists():
+            eligible = [int(value) for value in available.read_text().split() if int(value) <= ceiling]
+            if not eligible:
+                sys.exit('NanoPi has no supported frequency below its safety ceiling')
+            ceiling = max(eligible)
+        (policy / 'scaling_max_freq').write_text(str(ceiling))
+        deadline = time.monotonic() + 3
+        while int((policy / 'scaling_max_freq').read_text()) > 1800000 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if int((policy / 'scaling_max_freq').read_text()) > 1800000:
+            sys.exit('NanoPi CPU frequency ceiling did not apply')
+def missing(path):
+    # A power cut in the first half minute of a file leaves it there and empty.
+    return not path.exists() or path.stat().st_size == 0
+
+
+def written(*paths):
+    # ssh-keygen leaves this out. Not os.sync(): that waits for all the first start is unpacking to a
+    # slow card at the same time, and this service has a time limit.
+    for path in paths:
+        descriptor = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+def owners(path, user):
+    # wlanpi-core runs as root and would make this folder for itself, closed to the owner.
+    if not path.is_symlink():
+        path.mkdir(exist_ok=True)
+        if path.stat().st_uid == 0:
+            os.chown(path, user.pw_uid, user.pw_gid, follow_symlinks=False)
+
+
+identity = Path('/data/identity')
+machine_id = (identity / 'machine-id').read_text().strip()
+hostname_file = Path('/data/settings/hostname')
+if missing(hostname_file):
+    prefix = {'raspberry-pi-4': 'WC-pi4', 'wlanpi-go': 'WC-go', 'wlanpi-pro': 'WC-pro', 'raspberry-pi-5': 'WC-pi5', 'nanopi-zero2': 'WC-nanopi',
+              'radxa-cubie-a7z': 'WC-a7z', 'radxa-cubie-a7s': 'WC-a7s', 'radxa-dragon-q8b': 'WC-q8b', 'raspberry-pi-cm4': 'WC-cm4'}.get(model, 'WC-sensor')
+    hostname_file.write_text(prefix + '-' + machine_id[-6:] + '\n')
+    written(hostname_file, hostname_file.parent)
+hostname = hostname_file.read_text().strip()
+if not hostname or len(hostname) > 63 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-' for c in hostname):
+    sys.exit('Invalid persistent hostname')
+Path('/etc/hostname').write_text(hostname + '\n')
+subprocess.run(['hostname', hostname], check=True)
+hosts = Path('/etc/hosts')
+lines = [line for line in hosts.read_text().splitlines() if not line.startswith('127.0.1.1')]
+hosts.write_text('\n'.join(lines) + '\n127.0.1.1\t' + hostname + '\n')
+for kind in ('ed25519', 'rsa', 'ecdsa'):
+    key = identity / 'ssh' / ('ssh_host_' + kind + '_key')
+    if missing(key):
+        key.unlink(missing_ok=True)          # ssh-keygen asks before it replaces one
+        subprocess.run(['ssh-keygen', '-q', '-t', kind, '-N', '', '-f', str(key)], check=True)
+        written(key, key.with_name(key.name + '.pub'), key.parent)
+user = pwd.getpwnam('wlanpi')
+for path in (Path('/data/home/wlanpi'), Path('/data/captures')):
+    os.chown(path, user.pw_uid, user.pw_gid)
+    path.chmod(0o750)
+for folder in ('.local', '.local/share'):
+    try:
+        owners(Path('/data/home/wlanpi') / folder, user)
+    except OSError as error:      # a file or a link of the owner's own; no reason to stop SSH and the web page
+        print(f'wc-board-setup: /home/wlanpi/{folder}: {error}', file=sys.stderr)
+# Patched Broadcom firmware can supply a template MAC when the mainline DT
+# lacks the downstream firmware fixup. Assign a stable unique managed MAC.
+for iface in Path('/sys/class/net').iterdir():
+    driver = iface / 'device/driver'
+    if not driver.exists() or driver.resolve().name != 'brcmfmac' or not (iface / 'phy80211').exists():
+        continue
+    if (iface / 'type').read_text().strip() != '1':
+        continue
+    digest = hashlib.sha256((machine_id + ':brcmfmac:' + iface.name).encode()).hexdigest()[:10]
+    mac = '02:' + ':'.join(digest[i:i+2] for i in range(0, 10, 2))
+    subprocess.run(['ip', 'link', 'set', 'dev', iface.name, 'down'], check=True)
+    subprocess.run(['ip', 'link', 'set', 'dev', iface.name, 'address', mac], check=True)
+print('WLAN Commander board profile: ' + model)

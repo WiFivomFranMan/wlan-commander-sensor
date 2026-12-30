@@ -1,0 +1,8 @@
+# Orb Sensor service environment, read by orb.service (EnvironmentFile=-/etc/default/orb).
+# Keep Orb's measurement data in RAM, as Orb's own sensorbox images do. Orb otherwise
+# writes its measurement history to the sensor's SD card or USB stick, and the image's
+# write budget does not allow for that. The history is lost when Orb restarts; Orb's
+# configuration and identity still persist in /data/home/orb.
+# Never put an ORB_DEPLOYMENT_TOKEN here: one token in an image links every card flashed
+# from it to the same Orb account. Owners link their own sensor from the console.
+ORB_EPHEMERAL_MODE=1

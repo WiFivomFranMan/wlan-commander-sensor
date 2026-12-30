@@ -1,0 +1,24 @@
+[Unit]
+Description=WLAN Commander temperature telemetry and BE200 power-budget governor
+After=armbian-hardware-optimize.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/wc-thermal
+ExecStart=/usr/local/sbin/wc-thermal
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=wlan-commander
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+StateDirectory=wlan-commander/thermal
+StateDirectoryMode=0755
+Nice=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/wlan-commander /var/lib/wlan-commander/thermal
+
+[Install]
+WantedBy=multi-user.target

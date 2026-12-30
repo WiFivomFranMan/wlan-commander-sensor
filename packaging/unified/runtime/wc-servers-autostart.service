@@ -1,0 +1,14 @@
+[Unit]
+Description=Start opted-in WLAN Commander LAN test servers
+Requires=wc-identity-setup.service wc-tools.service
+After=wc-identity-setup.service wc-tools.service network-online.target
+Wants=network-online.target
+RequiresMountsFor=/data
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_servers.py autostart
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

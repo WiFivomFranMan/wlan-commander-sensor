@@ -1,0 +1,11 @@
+# Orb Sensor (https://orb.net) -- continuous connectivity measurement.
+#
+# The keyring beside this file is pinned in git rather than curl'd during the build, so the
+# trust decision is reviewable in a diff instead of being made afresh by whatever the network
+# hands the builder. It is Orb Forge Inc. <packages@orb.net>, RSA 4096, fingerprint
+# AC24 C3F8 2F82 BADB 6868  AE99 C196 8008 BFF8 4DF5. Packages are still verified against it
+# by apt at install time, so a compromised mirror cannot substitute a build.
+#
+# The suite is `orb`, not a Debian codename: one pool serves every release and every
+# architecture, which is why this works unchanged on trixie.
+deb [signed-by=/usr/share/keyrings/orbforge-keyring.gpg] https://pkgs.orb.net/stable/debian orb main

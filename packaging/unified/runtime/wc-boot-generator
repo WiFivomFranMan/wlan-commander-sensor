@@ -1,0 +1,39 @@
+#!/usr/bin/python3
+"""Generate the FAT mount corresponding to the root chosen by either bootloader."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+if Path('/etc/wc-slate7pro-abi').is_file():
+    # The verified Slate initramfs already mounted USB ROOT and DATA. Do not
+    # generate MMC/FAT mounts or report a generator failure at every reload.
+    sys.exit(0)
+
+source = subprocess.check_output(['findmnt', '-n', '-o', 'SOURCE', '/'], text=True).strip()
+match = re.fullmatch(r'(/dev/mmcblk[0-9]+p)([56])', os.path.realpath(source))
+# Only the Cubie A7Z boots from a SCSI disk (its UFS); its partitions have no 'p'.
+compatible = Path(os.environ.get('WC_DT_COMPATIBLE', '/proc/device-tree/compatible'))
+if not match and compatible.is_file() and 'radxa,cubie-a7z' in compatible.read_bytes().decode(
+        errors='replace').split('\0'):
+    match = re.fullmatch(r'(/dev/sd[a-z])([56])', os.path.realpath(source))
+if not match:
+    sys.exit('wc-boot-generator: unsupported root device')
+disk, part = match.groups()
+boot = disk + ('2' if part == '5' else '3')
+target = Path(sys.argv[1])
+wants = target / 'local-fs.target.requires'
+wants.mkdir(exist_ok=True)
+# Nothing on a Dragon Q8B writes its boot partition while it runs (an update writes the other one), so it
+# is mounted read-only: no block of it is ever rewritten, not even a folder's access date. A Pi's firmware
+# files are written at run time, so those boards keep theirs writable.
+dragon = compatible.is_file() and b'radxa,dragon-q8b' in compatible.read_bytes().split(b'\0')
+for name, device, location, filesystem, options in (
+    ('boot-firmware', boot, '/boot/firmware', 'vfat', 'ro' if dragon else 'defaults'),
+    ('data', disk + '7', '/data', 'ext4', 'defaults'),
+):
+    (target / (name + '.mount')).write_text(
+        '[Unit]\nDescription=WLAN Commander ' + name + '\nBefore=local-fs.target\n'
+        '[Mount]\nWhat=' + device + '\nWhere=' + location + '\nType=' + filesystem + '\nOptions=' + options + '\n')
+    (wants / (name + '.mount')).symlink_to('../' + name + '.mount')

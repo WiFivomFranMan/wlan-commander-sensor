@@ -1,0 +1,15 @@
+[Unit]
+Description=Writable Chromium package files for the active root slot
+# Not a local-fs.target mount: its source is prepared by an ordinary
+# service, which itself starts after sysinit.target (and so local-fs.target).
+DefaultDependencies=no
+Conflicts=umount.target
+Requires=wc-package-storage.service
+After=wc-package-storage.service
+Before=umount.target wc-kiosk.service
+
+[Mount]
+What=/data/package-storage/current/chromium
+Where=/usr/lib/chromium
+Type=none
+Options=bind,nodev

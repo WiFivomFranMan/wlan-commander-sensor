@@ -1,0 +1,14 @@
+[Unit]
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+Description=Preserve sensor login changes across A/B updates
+After=wc-board-setup.service
+Requires=wc-board-setup.service
+
+[Path]
+PathChanged=/etc/shadow
+Unit=wc-persist-login.service
+
+[Install]
+WantedBy=multi-user.target

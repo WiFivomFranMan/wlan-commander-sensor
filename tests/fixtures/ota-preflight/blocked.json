@@ -1,0 +1,126 @@
+{
+ "artifact_sha256": "3ecff91e2eb3a171ba6cc5fb4d80ba0d1c8430e043771dae9cb565b5ce1a75ea",
+ "carried": {
+  "accounts": [
+   "alice",
+   "redis"
+  ],
+  "add_ons": [
+   "Tailscale (on DATA)",
+   "monitoring add-on (on DATA)"
+  ],
+  "etc": [
+   {
+    "change": "added",
+    "path": "etc/myapp.conf"
+   },
+   {
+    "change": "modified",
+    "path": "etc/nanorc"
+   },
+   {
+    "change": "added",
+    "path": "etc/systemd/system/hello.service"
+   },
+   {
+    "change": "added",
+    "path": "etc/systemd/system/multi-user.target.wants/hello.service"
+   },
+   {
+    "change": "added",
+    "path": "etc/systemd/system/multi-user.target.wants/redis-server.service"
+   }
+  ],
+  "files": [
+   "/usr/local/bin/backup.sh"
+  ],
+  "packages": [],
+  "removed_from_base": [],
+  "units": [
+   "hello.service",
+   "redis-server.service"
+  ],
+  "var": [
+   "/var/lib/myapp/data.db"
+  ]
+ },
+ "conflicts": [
+  {
+   "choices": [
+    "drop"
+   ],
+   "code": "deb_unavailable",
+   "id": "cache:mosquitto",
+   "item": "mosquitto",
+   "kind": "cache",
+   "reason": "mosquitto cannot be carried: its exact version is neither saved on this sensor nor downloadable"
+  },
+  {
+   "choices": [
+    "drop"
+   ],
+   "code": "package_unresolvable",
+   "id": "package:redis-server",
+   "item": "redis-server",
+   "kind": "package",
+   "reason": "redis-server cannot be installed on the new image: redis-server : Depends: libjemalloc2 (>= 5.3) but it is not installable"
+  },
+  {
+   "choices": [
+    "drop"
+   ],
+   "code": "file_collision",
+   "id": "file:usr/local/bin/backup.sh",
+   "item": "/usr/local/bin/backup.sh",
+   "kind": "file",
+   "reason": "your file /usr/local/bin/backup.sh and the new image both provide this path"
+  },
+  {
+   "choices": [
+    "upload",
+    "drop"
+   ],
+   "code": "dashboards_addon",
+   "id": "addon:dashboards",
+   "item": "Advanced dashboards",
+   "kind": "addon",
+   "reason": "the dashboards were removed from the base image and the add-on could not be downloaded. Upload the add-on file in the console, or choose to update with dashboards off until it is installed"
+  },
+  {
+   "choices": [
+    "drop"
+   ],
+   "code": "root_space",
+   "id": "space:root",
+   "item": "root space",
+   "kind": "space",
+   "reason": "your packages and files need 2 MiB on the new root, but only 1 MiB is free above the 512 MiB floor"
+  }
+ ],
+ "dropped": [
+  "file:usr/local/bin/backup.sh"
+ ],
+ "from_version": "2.1.36",
+ "notes": [
+  {
+   "item": "htop",
+   "result": "now ships in the image (3.4.1-5); not reinstalled"
+  }
+ ],
+ "schema": 2,
+ "space": {
+  "available_bytes": 1048576,
+  "floor_bytes": 536870912,
+  "needed_bytes": 2117715,
+  "root_free_bytes": 537919488
+ },
+ "state": "blocked",
+ "time": 1792500000.0,
+ "unresolved": [
+  "addon:dashboards",
+  "cache:mosquitto",
+  "package:redis-server",
+  "space:root"
+ ],
+ "version": "2.1.37"
+}

@@ -1,0 +1,19 @@
+[Unit]
+Description=WLAN Pi API for the unified sensor
+Requires=wc-board-setup.service wc-tools.service wc-modes.service dbus.service
+After=wc-board-setup.service wc-tools.service wc-modes.service dbus.service network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/wlanpi-core
+Environment=PYTHONPATH=/usr/local/lib/wc-unified
+# Open to the network on purpose: apps of others made for the WLAN Pi use this port.
+# Do not close it or move it. Every route but the front page asks for a token.
+ExecStart=/opt/wlanpi-core/bin/uvicorn wlanpi_core.asgi:app --host 0.0.0.0 --port 31415 --workers 1
+Restart=on-failure
+RestartSec=5
+LogsDirectory=wlanpi_core
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

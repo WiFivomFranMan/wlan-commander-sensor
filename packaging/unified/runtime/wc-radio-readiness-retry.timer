@@ -1,0 +1,8 @@
+[Unit]
+Description=Look again at radios that were busy during the radio readiness check
+
+[Timer]
+# One shot, started only by wc-radio-readiness when a radio was in use (at most three per boot).
+OnActiveSec=300
+AccuracySec=30s
+Unit=wc-radio-readiness.service

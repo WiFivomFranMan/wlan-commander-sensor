@@ -1,0 +1,12 @@
+[Unit]
+Description=Service policy for package maintainer scripts on a booted sensor
+ConditionPathExists=/usr/local/lib/wc-unified/policy-rc.d
+
+[Mount]
+What=/usr/local/lib/wc-unified/policy-rc.d
+Where=/usr/sbin/policy-rc.d
+Type=none
+Options=bind,ro,nodev,nosuid
+
+[Install]
+WantedBy=local-fs.target

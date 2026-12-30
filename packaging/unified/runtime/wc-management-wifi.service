@@ -1,0 +1,22 @@
+[Unit]
+Description=WLAN Commander management Wi-Fi
+# Only boards whose management link is an onboard radio (the Cubie A7Z).
+ConditionPathExists=/run/wc-board/management-driver
+Requires=wc-board-setup.service
+After=wc-board-setup.service data.mount systemd-networkd.service
+Wants=systemd-networkd.service
+
+[Service]
+# Imports wc-wifi.txt from CONFIGFS, then runs wpa_supplicant on the radio;
+# the radio's firmware loads after boot, so a missing interface is retried.
+ExecStart=/usr/local/sbin/wc-management-wifi
+# Also after a clean end: another program that stops wpa_supplicant (a capture tool does) would
+# otherwise leave the board off its network until the next start.
+Restart=always
+# Except when there is nothing to do (no Wi-Fi set): each start would mount the card again.
+RestartPreventExitStatus=78
+SuccessExitStatus=78
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+[Unit]
+Description=WLAN Commander bounded integration jobs
+Requires=wc-identity-setup.service wc-tools.service wc-console-boot.service
+After=wc-identity-setup.service wc-tools.service wc-console-boot.service
+RequiresMountsFor=/data
+
+[Service]
+ExecStart=/opt/wlanpi-core/bin/python /usr/local/lib/wc-unified/wc_automation.py
+Environment=PYTHONPATH=/usr/local/lib/wc-unified
+Restart=on-failure
+RestartSec=5
+UMask=0077
+KillMode=control-group
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

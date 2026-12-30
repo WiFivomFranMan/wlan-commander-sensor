@@ -1,0 +1,3 @@
+# Offer the USB host role to a computer that attaches to a dual-role-data Type-C port (the Cubie
+# A7Z's USB-C 3). The script returns without doing anything on any other port or partner.
+SUBSYSTEM=="typec", ENV{DEVTYPE}=="typec_partner", ACTION=="add", TAG+="systemd", ENV{SYSTEMD_WANTS}+="wc-typec-device-role@%k.service"

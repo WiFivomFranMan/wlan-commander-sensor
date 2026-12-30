@@ -1,0 +1,13 @@
+[Unit]
+Description=Verify a previously requested EEPROM update
+After=wc-board-setup.service wc-thermal.service wlanpi-core.service
+ConditionPathExists=/data/wlan-commander/eeprom/active.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wc-eeprom reconcile
+TimeoutStartSec=180
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

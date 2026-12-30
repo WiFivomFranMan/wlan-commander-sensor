@@ -1,0 +1,13 @@
+[Unit]
+Description=Restore persistent WLAN Commander settings
+After=wc-board-setup.service systemd-timedated.service
+Requires=wc-board-setup.service
+Before=wc-tools.service wc-modes.service wc-monitor-boot.service wlanpi-fpms.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_settings.py apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

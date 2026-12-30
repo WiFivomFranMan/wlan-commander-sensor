@@ -1,0 +1,12 @@
+# Type=ether keeps this off the USB gadget link: Name= also matches alternative names, and
+# udev may give usb0 one that begins with "en".
+[Match]
+Name=eth* en*
+Type=ether
+
+# A port with no cable would otherwise delay network-online until it times out.
+[Link]
+RequiredForOnline=no
+
+[Network]
+DHCP=yes

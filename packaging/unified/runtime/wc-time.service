@@ -1,0 +1,24 @@
+[Unit]
+Description=WLAN Commander UTC sources, holdover and certificate readiness
+Requires=wc-time-restore.service wc-tools.service chrony.service
+After=wc-time-restore.service wc-tools.service chrony.service
+Before=wc-radius-autostart.service wc-mqtt.service wc-certificates.service
+RequiresMountsFor=/data/time
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/wc-time daemon
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+RuntimeDirectory=wc-time
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

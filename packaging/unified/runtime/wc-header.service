@@ -1,0 +1,15 @@
+[Unit]
+Description=Turn on the header functions the owner chose
+ConditionPathExists=/data/settings/header
+RequiresMountsFor=/data
+Wants=sys-kernel-config.mount
+After=local-fs.target sys-kernel-config.mount
+Before=usb-gadget.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wc-header apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

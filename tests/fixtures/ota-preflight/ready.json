@@ -1,0 +1,77 @@
+{
+ "artifact_sha256": "3ecff91e2eb3a171ba6cc5fb4d80ba0d1c8430e043771dae9cb565b5ce1a75ea",
+ "carried": {
+  "accounts": [
+   "alice",
+   "redis"
+  ],
+  "add_ons": [
+   "Tailscale (on DATA)",
+   "monitoring add-on (on DATA)"
+  ],
+  "etc": [
+   {
+    "change": "added",
+    "path": "etc/myapp.conf"
+   },
+   {
+    "change": "modified",
+    "path": "etc/nanorc"
+   },
+   {
+    "change": "added",
+    "path": "etc/systemd/system/hello.service"
+   },
+   {
+    "change": "added",
+    "path": "etc/systemd/system/multi-user.target.wants/hello.service"
+   },
+   {
+    "change": "added",
+    "path": "etc/systemd/system/multi-user.target.wants/redis-server.service"
+   }
+  ],
+  "files": [
+   "/usr/local/bin/backup.sh"
+  ],
+  "packages": [
+   {
+    "name": "mosquitto",
+    "version": "2.0.21-1"
+   },
+   {
+    "name": "redis-server",
+    "version": "5:8.0.2-3"
+   }
+  ],
+  "removed_from_base": [],
+  "units": [
+   "hello.service",
+   "mosquitto.service",
+   "redis-server.service"
+  ],
+  "var": [
+   "/var/lib/myapp/data.db"
+  ]
+ },
+ "conflicts": [],
+ "dropped": [],
+ "from_version": "2.1.36",
+ "notes": [
+  {
+   "item": "htop",
+   "result": "now ships in the image (3.4.1-5); not reinstalled"
+  }
+ ],
+ "schema": 2,
+ "space": {
+  "available_bytes": 1516240896,
+  "floor_bytes": 536870912,
+  "needed_bytes": 2117715,
+  "root_free_bytes": 2053111808
+ },
+ "state": "ready",
+ "time": 1792500000.0,
+ "unresolved": [],
+ "version": "2.1.37"
+}

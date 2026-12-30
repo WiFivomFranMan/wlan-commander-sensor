@@ -1,0 +1,3 @@
+# GPIO lines and SPI devices for the group that already has the older GPIO interface.
+SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="dialout", MODE="0660"
+SUBSYSTEM=="spidev", KERNEL=="spidev*", GROUP="dialout", MODE="0660"

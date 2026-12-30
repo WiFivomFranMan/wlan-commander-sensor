@@ -1,0 +1,22 @@
+[Unit]
+Description=Initialize stable Pi Bluetooth controller identity
+Requires=wc-board-setup.service
+After=wc-board-setup.service
+Before=bluetooth.service bt-agent.service wc-bluetooth.service
+RequiresMountsFor=/data/settings/bluetooth
+ConditionPathExists=!/data/settings/bluetooth-disabled
+ConditionPathExistsGlob=/sys/class/bluetooth/hci*
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_bluetooth_identity.py
+RemainAfterExit=yes
+TimeoutStartSec=30
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/wc-board
+
+[Install]
+WantedBy=multi-user.target

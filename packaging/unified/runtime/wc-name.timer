@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the sensor's network name after the start and every ten minutes
+
+[Timer]
+OnBootSec=100
+OnUnitActiveSec=10min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

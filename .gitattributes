@@ -1,0 +1,3 @@
+# Every file stays exactly as it is, also on Windows. A changed line ending would break scripts on the sensor.
+* -text
+*.pcap binary

@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "name": "wlan-commander-monitoring",
+  "version": "1.0.0",
+  "filename": "wlan-commander-monitoring-1.0.0-arm64.squashfs",
+  "url": "https://github.com/WiFivomFranMan/wlan-commander-sensor/releases/download/monitoring-addon-v1.0.0/wlan-commander-monitoring-1.0.0-arm64.squashfs",
+  "sha256": "8a18b578049a6430a1475dd44cfd883afe591d9158b5c2d483642d4884396de4",
+  "bytes": 243945472,
+  "unpacked_bytes": 999282001,
+  "squashfs_tools": "mksquashfs version 4.6.1 (2023/03/25)"
+}

@@ -1,0 +1,22 @@
+[Unit]
+Description=Go back to the previous version when an update on trial hangs
+# First, and through everything: before the mounts, in emergency mode, and until the last
+# step of a shutdown. It ends at once when this start is not a trial.
+DefaultDependencies=no
+IgnoreOnIsolate=yes
+# The Slate 7 Pro keeps its trial elsewhere (wc_slate7pro).
+ConditionPathExists=!/etc/wc-slate7pro-abi
+
+[Service]
+Type=exec
+# On an ordinary start it ends at once. Until sysinit.target is reached, everything that starts asks for
+# this unit again: 3 to 6 times, and the sixth within 10 s is a failed service.
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/wc-trial-guard
+OOMScoreAdjust=-1000
+# Not a real-time policy: this kernel allows a service none, and it would not start.
+Nice=-20
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=sysinit.target

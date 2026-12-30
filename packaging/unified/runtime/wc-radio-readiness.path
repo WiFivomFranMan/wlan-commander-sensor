@@ -1,0 +1,9 @@
+[Unit]
+Description=Recheck radios after the regulatory country setting changes
+
+[Path]
+PathChanged=/data/settings/regdomain.conf
+Unit=wc-radio-readiness.service
+
+[Install]
+WantedBy=multi-user.target

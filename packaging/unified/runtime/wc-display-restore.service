@@ -1,0 +1,17 @@
+[Unit]
+Description=Keep the owner's touchscreen boot setting through an image update
+# Before the panel and kiosk start, on every boot: an image staged by an
+# updater without the display step would otherwise boot without the owner's
+# panel (wc_display.restore_boot). Writes only when the boot tree differs.
+After=wc-board-setup.service
+Before=wc-display.service wc-panel-xorg.service wc-kiosk.service
+RequiresMountsFor=/data /boot/firmware
+ConditionPathExists=/data/settings/display.json
+
+[Service]
+Type=oneshot
+Environment=PYTHONPATH=/usr/local/lib/wc-unified
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_display.py restore-boot
+
+[Install]
+WantedBy=multi-user.target

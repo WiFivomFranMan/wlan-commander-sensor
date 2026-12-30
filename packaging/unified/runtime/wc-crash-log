@@ -1,0 +1,65 @@
+#!/usr/bin/python3
+"""Keep the kernel's last words of a start that crashed.
+
+The journal is in memory and reaches the card only at a proper shutdown, so a crash took its own
+explanation with it. The kernel argument reserve_mem=1M:4096:wcoops sets a megabyte aside at the same
+place on every start, and ramoops puts the last kernel log there when the kernel panics. It survives a
+restart, not a power cut, and a board that hangs without a panic leaves nothing.
+Tried on a Raspberry Pi 5: 59 KB, back after 56 seconds.
+
+Only Raspberry Pi and Dragon Q8B get the argument with an update. The others take their arguments from
+the start record on the card, which an update does not change.
+"""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+STORE = Path('/sys/fs/pstore')
+KEPT = Path('/data/wlan-commander/crashes')
+RELEASE = Path('/etc/wlan-commander-release')
+KEEP = 5
+RAMOOPS = ('mem_name=wcoops', 'mem_size=0x100000', 'record_size=0x20000', 'ecc=1')
+
+
+def number(path):
+    return int(path.stem.split('-')[1])
+
+
+def collect(store=STORE, kept=KEPT):
+    """Moves what the kernel kept to the card. Returns the new files."""
+    found = sorted(store.glob('dmesg-*'))
+    if not found:
+        return []
+    kept.mkdir(mode=0o700, parents=True, exist_ok=True)
+    old = sorted((p for p in kept.glob('crash-*.txt') if re.fullmatch(r'crash-\d+', p.stem)), key=number)
+    count, made = number(old[-1]) if old else 0, []
+    version = re.search(r'(?m)^WC_VERSION=(.*)$', RELEASE.read_text()) if RELEASE.exists() else None
+    for record in found:
+        count += 1
+        path = kept / f'crash-{count}.txt'
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'wb') as file:
+            file.write(f'# {record.name}, found by {version[1] if version else "an unknown version"}\n'.encode())
+            file.write(record.read_bytes())
+            file.flush()
+            os.fsync(file.fileno())
+        record.unlink()                 # makes room for the next one
+        made.append(path)
+    for path in (old + made)[:-KEEP]:
+        path.unlink()
+    return made
+
+
+def main():
+    try:
+        subprocess.run(['modprobe', 'ramoops', *RAMOOPS], check=True, capture_output=True, text=True, timeout=30)
+        for path in collect():
+            print(f'wc-crash-log: the start before this one crashed; its last kernel messages are in {path}', flush=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        # Never a failed service: on an update's trial that would send a good version back.
+        print(f'wc-crash-log: {error}: {(getattr(error, "stderr", None) or "").strip()}', file=sys.stderr, flush=True)
+
+
+if __name__ == '__main__':
+    main()

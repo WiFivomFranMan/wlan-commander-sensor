@@ -1,0 +1,22 @@
+[Unit]
+Description=Prepare root slot B after the first boot, then grow root A
+# Only units sized by a 2.1.42 (fresh-image/v4) first boot have this record;
+# the initramfs republishes it on every boot until the copy is done.
+ConditionPathExists=/run/wc-fresh/transaction.json
+ConditionPathExists=!/data/wlan-commander/slot-prepare/done
+Requires=wc-board-setup.service
+After=wc-board-setup.service wc-grow-data.service local-fs.target
+# Gigabytes of copying: first let the owner reach the sensor.
+After=wc-package-storage.service wc-portal.service nginx.service ssh.service
+RequiresMountsFor=/data
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wc-prepare-slot
+# Background work: the sensor is usable while this runs.
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=4h
+
+[Install]
+WantedBy=multi-user.target

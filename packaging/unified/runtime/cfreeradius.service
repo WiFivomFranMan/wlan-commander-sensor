@@ -1,0 +1,22 @@
+[Unit]
+Description=WLAN Commander managed CfreeRADIUS
+After=wc-identity-setup.service network.target
+Requires=wc-identity-setup.service
+RequiresMountsFor=/data/settings/radius
+ConditionPathExists=/usr/local/sbin/cfreeradius
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/python3 /usr/local/lib/wc-unified/wc_radius.py init
+ExecStart=/usr/local/sbin/cfreeradius
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/data/settings/radius
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

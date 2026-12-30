@@ -1,0 +1,7 @@
+# A wireless radio (phy) appeared or went away: restate the radio inventory.
+# ieee80211, not net: the check's own temporary interfaces must not trigger it again.
+# The service debounces, so a hub bringing up three radios still costs one run.
+ACTION=="add|remove", SUBSYSTEM=="ieee80211", RUN+="/usr/bin/systemctl --no-block start wc-radio-readiness.service"
+# A firmware restart keeps the phy but gives the card's MHI bus a new channel device. Only the
+# Qualcomm WCN7850 (17cb:1107) needs the check then: its 2.4 GHz receiver is primed again.
+ACTION=="add", SUBSYSTEM=="mhi", KERNEL=="mhi*_IPCR", ATTRS{vendor}=="0x17cb", ATTRS{device}=="0x1107", RUN+="/usr/bin/systemctl --no-block start wc-radio-readiness.service"

@@ -1,0 +1,22 @@
+[Unit]
+Description=Apply the owner's first-boot card bundle (WC-CONF.TXT on CONFIGFS)
+# Never-claimed units only: the initramfs marks a factory login, wc_identity
+# replaces it with its setup record on the first boot.
+ConditionPathExists=/data/identity/wc-factory-login
+ConditionPathExists=!/data/identity/wc-setup.json
+ConditionPathExists=!/data/identity/wc-first-config.json
+Requires=wc-board-setup.service
+After=local-fs.target wc-board-setup.service
+Before=wc-identity-setup.service wc-settings.service wc-management-wifi.service wc-bluetooth-identity.service wc-bluetooth.service ssh.service avahi-daemon.service
+RequiresMountsFor=/data
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_first_config.py
+# A refusal is reported on the card (WC-CONF.RES) and must not hold the boot.
+SuccessExitStatus=2
+UMask=0077
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

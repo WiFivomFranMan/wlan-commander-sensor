@@ -1,0 +1,25 @@
+[Unit]
+Description=WLAN Commander opt-in MQTT telemetry publisher
+After=wc-identity-setup.service network-online.target
+Requires=wc-identity-setup.service
+Wants=network-online.target
+RequiresMountsFor=/data
+
+[Service]
+ExecStart=/opt/wlanpi-core/bin/python /usr/local/lib/wc-unified/wc_mqtt.py
+Environment=PYTHONPATH=/usr/local/lib/wc-unified
+Restart=on-failure
+RestartSec=10
+UMask=0077
+MemoryMax=96M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/data/settings/integrations
+# The 2 s publisher heartbeat (status.json) is kept in RAM.
+RuntimeDirectory=wc-mqtt
+RuntimeDirectoryMode=0700
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

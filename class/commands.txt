@@ -1,0 +1,100 @@
+AI Your Pi: everything you copy, as whole lines. Copy, don't type.
+Tried on a Mac, the Linux lines on Ubuntu. The Windows lines and the "agy" lines for Mac and Windows are NOT TRIED YET.
+What each line does: class/README.md
+
+TWO WINDOWS  Terminal (Mac) or PowerShell (Windows), twice. Left: your AI. Right: your own commands.
+New folder, go in:      mkdir first        cd first
+One folder up:          cd ..
+"agy" is Google's Antigravity CLI, with Gemini.
+Leave your AI:          /exit  (Claude Code, agy)      /quit  (Codex)
+New chat:               /clear (Claude Code, agy)      /new   (Codex)
+Leave git diff:         q
+
+DAY 1
+
+Get the source (right window). Then in the left window: leave your AI, cd ../wlan-commander-sensor, start it again.
+git clone --depth 1 https://github.com/WiFivomFranMan/wlan-commander-sensor
+cd wlan-commander-sensor
+From the stick ([stick] is for example E: on Windows, /Volumes/CLASS on a Mac):
+git clone [stick]/wlan-commander-sensor.bundle
+
+Log in without a password: say "Read class/README.md, part 0. Set it up for my system." The check:
+ssh sensor "cat /etc/wlan-commander-release"
+
+Your page on the sensor (right window, in wlan-commander-sensor). The second line is ONE line.
+ssh sensor "mkdir -p mytool"
+scp class/01-saved-capture/mytool.py class/01-saved-capture/clinic.pcap class/03-service/page.py class/03-service/mytool.service class/03-service/install.sh sensor:mytool/
+ssh sensor "sudo sh mytool/install.sh"
+Then open http://198.18.42.1:8088   (the first look can take two minutes)
+
+After every change
+scp class/03-service/page.py sensor:mytool/
+ssh sensor "sudo sh mytool/install.sh"
+
+What did I change? Undo it
+git diff
+git restore .
+
+No AI today? The finished change (Windows: copy in place of cp)
+cp class/page-red.py class/03-service/page.py
+
+Another sensor on the cable ("host key changed")
+ssh-keygen -R 198.18.42.1
+
+THE PCAPAI TOOLS FOR YOUR AI  One whole line, in your own window. Then start your AI again
+and ask: "Which tools do you have for a Wi-Fi capture?"
+Mac, Claude Code:
+claude mcp add -s user pcapai -- "/Applications/PCAPAI Desktop.app/Contents/MacOS/pcapai-mcp"
+Mac, Codex:
+codex mcp add pcapai -- "/Applications/PCAPAI Desktop.app/Contents/MacOS/pcapai-mcp"
+Mac, Gemini:
+agy mcp add pcapai "/Applications/PCAPAI Desktop.app/Contents/MacOS/pcapai-mcp"
+Windows, Claude Code:
+claude mcp add -s user pcapai -- "C:\Program Files\PCAPAI Desktop\pcapai-mcp.exe"
+Windows, Codex:
+codex mcp add pcapai -- "C:\Program Files\PCAPAI Desktop\pcapai-mcp.exe"
+Windows, Gemini:
+agy mcp add pcapai "C:\Program Files\PCAPAI Desktop\pcapai-mcp.exe"
+Linux, Claude Code:
+claude mcp add -s user pcapai -- /usr/bin/pcapai-mcp
+Linux, Codex:
+codex mcp add pcapai -- /usr/bin/pcapai-mcp
+Linux, Gemini:
+agy mcp add pcapai /usr/bin/pcapai-mcp
+Typed it wrong? Claude Code: take it out, then once more
+claude mcp remove -s user pcapai
+
+DAY 2
+
+Both windows first. Then start your AI in the left one.
+cd wlan-commander-sensor
+
+A folder with only the practice files (right window, in wlan-commander-sensor).
+mkdir ../day2
+cp class/01-saved-capture/clinic.pcap ../day2/
+cp class/class-floor.openintent.zip ../day2/
+cd ../day2
+Left window: leave your AI, cd ../day2, start it again.
+
+Count it yourself. Mac, once in your own window:
+alias pcapai='"/Applications/PCAPAI Desktop.app/Contents/MacOS/pcapai"'
+Then, on Mac, Windows and Linux:
+pcapai filter -i clinic.pcap --count -f "frame"
+pcapai filter -i clinic.pcap --count -f "wlan.fc.type == 2"
+pcapai filter -i clinic.pcap --count -f "wlan.fc.retry == 1"
+pcapai filter -i clinic.pcap --count -f "wlan.fc.type == 2 && wlan.addr == 02:00:5e:20:00:02"
+pcapai filter -i clinic.pcap --count -f "wlan.fc.type == 2 && wlan.addr == 02:00:5e:20:00:02 && wlan.fc.retry == 1"
+pcapai filter -i clinic.pcap --count -f "eapol && wlan.addr == 02:00:5e:20:00:03"
+
+THE SENTENCES FOR YOUR AI
+
+Use my sensor. List the networks whose names start with WLPC-LAB, with channel and signal. Only listen. Change nothing. Send nothing.
+
+Use PCAPAI. Open clinic.pcap. Before I look at anything in it: is the capture itself good enough to trust? Two sentences.
+
+Use PCAPAI. Open clinic.pcap. Three clients use WLPC-LAB-A. One is fine, one is too far away, one can't connect. Which is which? Give me the filter behind every answer.
+
+In a new chat:
+Use PCAPAI. Open clinic.pcap. What percent of the packets are retries?
+
+PCAPAI says 10.7 percent of the floor is weak. Where? Read the survey file in this folder and give me the room.

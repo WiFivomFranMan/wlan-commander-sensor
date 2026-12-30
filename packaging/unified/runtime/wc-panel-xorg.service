@@ -1,0 +1,14 @@
+[Unit]
+Description=WLAN Commander software-rendered panel X server
+After=wc-display.service
+ConditionPathExists=/run/wc-display/xorg.conf
+
+[Service]
+ExecStart=/usr/lib/xorg/Xorg :7 vt7 -keeptty -nolisten tcp -auth /run/wc-display/Xauthority -config /run/wc-display/xorg.conf -logfile /run/wc-display/Xorg.log
+StandardInput=tty
+TTYPath=/dev/tty7
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+Restart=on-failure
+RestartSec=3

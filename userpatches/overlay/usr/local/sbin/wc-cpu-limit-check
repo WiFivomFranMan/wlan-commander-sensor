@@ -1,0 +1,43 @@
+#!/bin/sh
+# Read back the boot policy. Failure is visible in systemd and the persistent journal.
+#
+# Wait for the value to settle rather than losing a race to it. armbian-hardware-optimize
+# exits before the ceiling is readable: the RK3528 cpufreq readback lags the sysfs write
+# by about 20 ms, so a check in the same moment still sees the old value and fails for nothing.
+set -eu
+
+deadline=$(( $(date +%s) + 30 ))
+while :; do
+    found=0
+    bad=''
+    for policy in /sys/devices/system/cpu/cpufreq/policy*; do
+        [ -d "$policy" ] || continue
+        found=1
+        maximum=$(cat "$policy/scaling_max_freq" 2>/dev/null || true)
+        case "$maximum" in
+            ''|*[!0-9]*) bad="$policy is unreadable" ;;
+            *) if [ "$maximum" -gt 1800000 ]; then bad="$policy is $maximum kHz"; fi ;;
+        esac
+    done
+
+    if [ "$found" -eq 1 ] && [ -z "$bad" ]; then
+        for policy in /sys/devices/system/cpu/cpufreq/policy*; do
+            [ -d "$policy" ] || continue
+            echo "CPU ceiling verified: $policy is $(cat "$policy/scaling_max_freq") kHz"
+        done
+        exit 0
+    fi
+
+    now=$(date +%s)
+    if [ "$now" -ge "$deadline" ]; then
+        break
+    fi
+    sleep 1
+done
+
+if [ "$found" -eq 0 ]; then
+    echo 'CPU frequency policy unavailable after 30 s' >&2
+else
+    echo "CPU ceiling verification failed: $bad (expected <=1800000), still wrong after 30 s" >&2
+fi
+exit 1

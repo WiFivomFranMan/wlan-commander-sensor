@@ -1,0 +1,24 @@
+[Unit]
+Description=Prepare unique WLAN Commander login and enrollment
+Requires=wc-board-setup.service
+After=wc-board-setup.service
+Before=ssh.service avahi-daemon.service wlanpi-core.service nginx.service
+# Both mount CONFIGFS at every start on boards with a management radio.
+Before=wc-management-wifi.service
+RequiresMountsFor=/data
+StartLimitIntervalSec=900
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_identity.py
+RemainAfterExit=yes
+UMask=0077
+TimeoutStartSec=120
+Restart=on-failure
+RestartSec=2
+# As in wc-board-setup.service: what needs this waits for the next run.
+RestartMode=direct
+
+[Install]
+WantedBy=multi-user.target

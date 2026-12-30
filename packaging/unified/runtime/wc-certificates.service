@@ -1,0 +1,20 @@
+[Unit]
+Description=Renew the operator-configured sensor HTTPS certificate
+After=wc-identity-setup.service nginx.service network-online.target
+Requires=wc-identity-setup.service
+Wants=network-online.target
+RequiresMountsFor=/data
+
+[Service]
+Type=oneshot
+ExecStart=/opt/wc-certificates/bin/python /usr/local/lib/wc-unified/wc_certificates.py
+Environment=PYTHONPATH=/usr/local/lib/wc-unified
+UMask=0077
+TimeoutStartSec=180
+# It talks to a certificate authority. Besides the certificates and the audit trail it needs /run (the
+# challenge, the clock's lock, nginx's pid file) and nginx's logs, which `nginx -t` opens.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/data/identity/tls /data/settings/integrations /run /var/log/nginx
+ProtectHome=yes
+PrivateTmp=yes

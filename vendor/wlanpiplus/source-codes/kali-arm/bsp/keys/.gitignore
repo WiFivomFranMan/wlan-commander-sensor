@@ -1,0 +1,13 @@
+# Only public keys belong here. This keeps private ones out, also after `git add .` in the wrong folder.
+*.key
+*.KEY
+*.p8
+*.P8
+*.pfx
+*.PFX
+*.p12
+*.P12
+*.jks
+id_rsa
+id_ecdsa
+id_ed25519

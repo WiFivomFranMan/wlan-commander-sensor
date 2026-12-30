@@ -1,0 +1,73 @@
+# Settings of wc-update, read by wc-update.service.
+#
+# There is no setting for installing by itself: a sensor must not restart in the middle of a survey. It
+# checks, and downloads if you like; the owner presses Install.
+
+# Download a newer version as soon as it is published. Off for a metered connection; the check itself goes on.
+WC_UPDATE_AUTO_DOWNLOAD=on
+
+# Seconds between checks. After a network failure it tries again after 1, 2, 4… minutes, up to this.
+WC_UPDATE_INTERVAL=21600
+
+# The list of published versions. A phone can bring the same list when the sensor has no internet.
+WC_UPDATE_CATALOGUE_URL=https://wlancommander.com/releases.json
+
+# Which entry of the list this sensor is. Normally WC_PRODUCT from /etc/wlan-commander-release; set it only to
+# try another entry.
+#WC_UPDATE_PRODUCT=wlanpi-go
+
+# Take only entries of this channel. An entry without one is stable. "any" takes all.
+WC_UPDATE_CHANNEL=stable
+
+# A unified sensor does not use the line above. It follows the stable versions or the betas: the choice made in
+# the console or with `wc-update line`, else this setting, else the line its image belongs to.
+#WC_UPDATE_LINE=stable
+
+# Downloads. Never on the system partition: an image would fill it.
+WC_UPDATE_DOWNLOAD_DIR=/data/updates
+
+# Records that must survive the change to the other system, so they are on the partition both share.
+WC_UPDATE_STATE_DIR=/data/wlan-commander/update
+
+# Refuse to start a download that would leave less than this free.
+WC_UPDATE_FREE_MARGIN_BYTES=67108864
+
+# Checks before an install.
+# Ports an app would be connected to. Not SSH: the app starts the install over SSH.
+WC_UPDATE_SESSION_PORTS=31415
+# Lowest battery charge for an install.
+WC_UPDATE_MIN_BATTERY_PERCENT=40
+# "on" refuses an install when the board reports no power supply at all. Most boards with a plug report none.
+WC_UPDATE_REQUIRE_POWER=off
+
+# Checks of a new version before it is kept.
+WC_UPDATE_CORE_HOST=127.0.0.1
+WC_UPDATE_CORE_PORT=31415
+# This address answers 401 without a token, which shows that the server and its sign-in both run. "/" answers
+# 500 also when all is well.
+WC_UPDATE_CORE_PATH=/api/v1/system/device/model
+# How long to wait for wlanpi-core. It starts late.
+WC_UPDATE_CORE_WAIT=120
+
+# The helpers, as full paths: a different PATH can then not pick another program, and tests can put their own
+# here.
+WC_UPDATE_VERIFIER=/usr/local/bin/verify-artifact.sh
+WC_UPDATE_BOOT_INFO=/usr/local/sbin/boot-info
+WC_UPDATE_FLASH=/usr/local/sbin/update-alternate-partition
+WC_UPDATE_TRYBOOT=/usr/local/sbin/tryboot-alternate
+WC_UPDATE_COMMIT=/usr/local/sbin/commit-current-partition
+# Not dpkg: that would stop at a question nobody can answer. See wc-install-deb.sh.
+WC_UPDATE_DEB_INSTALLER=/usr/local/sbin/wc-install-deb
+
+# Seconds for writing about 5 GB to the other system half.
+WC_UPDATE_FLASH_TIMEOUT=3600
+# Time for the signature check: base + size / rate. The file is read up to three times, and the speed of the
+# card decides. Running out of time says nothing about the file; it is tried again.
+WC_UPDATE_VERIFY_TIMEOUT_BASE=120
+WC_UPDATE_VERIFY_BYTES_PER_SECOND=10000000
+
+# Nothing here mounts the other system half. wc-update asks `boot-info --inactive-release` instead, because
+# writing to that half is refused while it is mounted.
+
+# There is no setting that allows a downgrade. An old image has a perfect signature too, so only the version
+# keeps it out. For one time there is `wc-update stage --allow-downgrade`.

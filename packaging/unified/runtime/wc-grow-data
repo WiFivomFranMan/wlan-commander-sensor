@@ -1,0 +1,58 @@
+#!/usr/bin/python3
+"""Expand filesystems inside validated capacity-aware factory partitions.
+
+Never move partition starts or enlarge system partitions on a populated disk.
+The factory preparer selects their sizes from detected target capacity.
+"""
+import json
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, '/usr/local/lib/wc-unified')
+import wc_ab
+import contract
+
+if os.geteuid() != 0:
+    sys.exit('wc-grow-data requires root')
+with open('/run/lock/wc-ab.lock', 'a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    # Recovery is limited to an extended container enlarged before partition 7.
+    # No root/boot start or size mismatch is admitted. Other callers keep the
+    # strict contract until this service has finished the interrupted growth.
+    state = wc_ab.device_state(allow_pending_data_growth=True)
+    disk, sector = state['disk'], state['sector']
+    node = lambda number: wc_ab.layout.partition_node(disk, number)
+    size = int(wc_ab.output('blockdev', '--getsize64', disk))
+    original = json.loads(wc_ab.output('sfdisk', '--json', disk))
+    contract.validate_partition_table(original, disk, allow_pending_data_growth=True, sector=sector)
+    if any((p['start'] + p['size']) * sector > size for p in original['partitiontable']['partitions']):
+        sys.exit('partition extends beyond detected media capacity')
+    if subprocess.run(['findmnt', '-rn', '-S', state['inactive_root']], stdout=subprocess.DEVNULL).returncode == 0:
+        sys.exit('inactive root is mounted; refusing offline growth')
+    if wc_ab.slot_preparation_pending():
+        # A 2.1.42 first boot left the factory B in place for wc-prepare-slot.
+        # Root A grows only after B is copied, because A's growth overwrites it.
+        print('wc-grow-data: slot B is being prepared; root growth is left to wc-prepare-slot')
+    else:
+        if wc_ab.inactive_root_ready(state):
+            wc_ab.grow_root(state['inactive_root'])
+        else:
+            print('wc-grow-data: the inactive slot holds no root; the next update writes it')
+        wc_ab.run('resize2fs', node(5 if state['active_set'] == 'A' else 6))
+    parts = original['partitiontable']['partitions']
+    end = (parts[-1]['start'] + parts[-1]['size']) * sector
+    ext_end = (parts[3]['start'] + parts[3]['size']) * sector
+    if size - end >= 64 * 1024**2 or ext_end != end:
+        backup = Path('/data/wlan-commander/factory-partitions.sfdisk')
+        if not backup.exists():
+            wc_ab.atomic(backup, wc_ab.output('sfdisk', '--dump', disk) + '\n')
+        for number in (4, 7):
+            result = subprocess.run(['growpart', disk, str(number)], text=True, capture_output=True)
+            if result.returncode and not (result.returncode == 1 and 'NOCHANGE:' in result.stdout):
+                sys.exit('growpart failed: ' + result.stdout + result.stderr)
+        contract.validate_partition_table(json.loads(wc_ab.output('sfdisk', '--json', disk)), disk, sector=sector)
+        wc_ab.run('partx', '--update', '--nr', '7', disk)
+    wc_ab.run('resize2fs', node(7))

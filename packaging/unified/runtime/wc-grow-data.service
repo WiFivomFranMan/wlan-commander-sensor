@@ -1,0 +1,13 @@
+[Unit]
+Description=Grow the unified sensor persistent data partition
+Requires=wc-board-setup.service
+After=wc-board-setup.service local-fs.target
+Before=wc-update.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wc-grow-data
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

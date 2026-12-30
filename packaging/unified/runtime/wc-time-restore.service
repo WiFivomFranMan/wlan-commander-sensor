@@ -1,0 +1,14 @@
+[Unit]
+Description=Restore the sensor's estimated UTC before identity and time services
+RequiresMountsFor=/data
+After=local-fs.target
+Before=chrony.service wc-identity-setup.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wc-time restore
+RemainAfterExit=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

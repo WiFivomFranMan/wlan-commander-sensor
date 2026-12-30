@@ -1,0 +1,21 @@
+[Unit]
+Description=My own sensor tool (page on port 8088)
+After=network.target
+RequiresMountsFor=/data
+
+[Service]
+User=wlanpi
+ExecStart=/usr/bin/python3 /home/wlanpi/mytool/page.py
+Environment=MYTOOL_ADDRESS=198.18.42.1
+Environment=MYTOOL_CAPTURE=/home/wlanpi/mytool/clinic.pcap
+Restart=on-failure
+RestartSec=5
+# It may look, not touch: no writing, no root, little memory.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+NoNewPrivileges=yes
+MemoryMax=200M
+
+[Install]
+WantedBy=multi-user.target

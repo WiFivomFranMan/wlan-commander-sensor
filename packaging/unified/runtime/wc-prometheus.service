@@ -1,0 +1,19 @@
+[Unit]
+Description=Optional Commander metrics history (monitoring add-on)
+Requires=opt-wc\x2dmonitoring.mount
+After=opt-wc\x2dmonitoring.mount network.target
+RequiresMountsFor=/data/monitoring/prometheus
+
+[Service]
+User=prometheus
+Group=prometheus
+ExecStart=/opt/wc-monitoring/prometheus/prometheus --config.file=/opt/wc-monitoring/commander/prometheus.yml --storage.tsdb.path=/data/monitoring/prometheus --storage.tsdb.retention.time=24h --storage.tsdb.retention.size=128MB --web.listen-address=127.0.0.1:9090
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/data/monitoring/prometheus
+MemoryMax=192M
+CPUQuota=25%
+

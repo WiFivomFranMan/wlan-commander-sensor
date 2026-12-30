@@ -1,0 +1,920 @@
+#!/usr/bin/env python3
+"""Multi-interface RAM-first -> /data spill packet capture spooler with byte-exact resume & WCSP live mux."""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import gzip
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+RUN_SPOOL_ROOT = Path('/run/wlan-commander/spool')
+DATA_SPOOL_ROOT = Path('/data/captures/spool')
+ONLY_IN_MEMORY = 'The card has no room: {} MB of this recording are only in the sensor\'s memory and are lost when it restarts'
+STILL_IN_MEMORY = ('The card is full, and an earlier recording is still only in the sensor\'s memory. Make room on the card first, '
+                   'or restart the sensor and lose that recording')
+NOT_MOVED = ('An earlier recording is still only in the sensor\'s memory, and moving it to the card failed. Try again; '
+             'a restart frees the memory but loses that recording')
+DATA_FREE_FLOOR = 512 * 1024 * 1024          # 512 MiB floor
+DEFAULT_RAM_CAP = 8 * 1024 * 1024            # What waits in memory before it moves to /data; a pulled plug loses no more
+LIVE_BACKLOG_HIGH = 2 * 1024 * 1024          # Switch live mux to sampled header-only mode above 2 MiB lag
+LIVE_BACKLOG_LOW = 512 * 1024                # Resume full live packets once backlog drains below 512 KiB
+LIVE_BACKLOG_MAX = 8 * 1024 * 1024           # Most the live mux may hold in memory for a phone that stopped reading
+SAMPLED_HEADER_BYTES = 96                    # L2+L3+L4 headers in sampled msg_type=2
+
+PCAP_MAGIC_LE = 0xA1B2C3D4
+PCAP_MAGIC_BE = 0xD4C3B2A1
+PCAP_MAGIC_NS_LE = 0xA1B23C4D
+
+WCSP_MAGIC = b'WS'
+MSG_FULL_PKT = 1
+MSG_SAMPLED_PKT = 2
+MSG_STATS = 3
+MSG_PCAP_HDR = 4
+
+
+def _valid_session(session_id: str) -> bool:
+    return bool(session_id and re.fullmatch(r'[A-Za-z0-9._-]{1,64}', session_id))
+
+
+def _valid_iface(iface: str) -> bool:
+    return bool(iface and re.fullmatch(r'[A-Za-z0-9._:-]{1,32}', iface))
+
+
+def _atomic_write_json(path: Path, payload: dict, durable: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n')
+    if durable:
+        _on_card(tmp)
+    os.replace(tmp, path)
+    if durable:
+        _on_card(path)
+
+
+def _existing(path: Path) -> Path:
+    return next(folder for folder in (path, *path.parents) if folder.exists())
+
+
+@contextmanager
+def _between(folder: Path, how: int):
+    """A move from memory to the card and a fetch do not see each other half-way. Yields the lock file: it
+    names the length a file on the card had before the move that is going on, for whoever finds it dead."""
+    with open(folder / 'move.lock', 'a+') as lock:
+        fcntl.flock(lock, how)
+        yield lock
+
+
+def _move_to_card(folder: Path, ram: Path, disk: Path) -> int:
+    """Append a file in memory to its part on the card, and empty it. All or nothing."""
+    with _between(folder, fcntl.LOCK_EX) as lock:
+        before = disk.stat().st_size if disk.exists() else 0
+        lock.truncate(0)
+        lock.write(json.dumps({disk.name: before}))
+        lock.flush()
+        try:
+            with open(ram, 'rb') as source, open(disk, 'ab') as target:
+                shutil.copyfileobj(source, target, 1024 * 1024)
+            moved = disk.stat().st_size - before
+            ram.unlink()                    # a new file, not an emptied one: a fetch may still read this one
+        except OSError:
+            if disk.exists():
+                os.truncate(disk, before)
+            raise
+        finally:
+            lock.truncate(0)
+    return moved
+
+
+def _on_card(path: Path) -> None:
+    for target in (path, path.parent):
+        fd = os.open(target, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def encode_wcsp_frame(msg_type: int, iface_idx: int, payload: bytes) -> bytes:
+    return struct.pack('<2sBBI', WCSP_MAGIC, msg_type & 0xFF, iface_idx & 0xFF, len(payload)) + payload
+
+
+def decode_wcsp_frames(data: bytes):
+    """Generator yielding (msg_type, iface_idx, payload) from a WCSP byte buffer."""
+    pos = 0
+    while pos + 8 <= len(data):
+        magic, mtype, idx, length = struct.unpack_from('<2sBBI', data, pos)
+        if magic != WCSP_MAGIC:
+            raise ValueError(f'Invalid WCSP magic at offset {pos}: {magic!r}')
+        pos += 8
+        if pos + length > len(data):
+            raise ValueError('Truncated WCSP frame payload')
+        yield mtype, idx, data[pos:pos + length]
+        pos += length
+
+
+def parse_pcap_header(hdr: bytes) -> tuple[str, int, int]:
+    if len(hdr) != 24:
+        raise ValueError('Classic pcap header must be 24 bytes')
+    magic_le = struct.unpack_from('<I', hdr, 0)[0]
+    if magic_le in (PCAP_MAGIC_LE, PCAP_MAGIC_NS_LE):
+        endian = '<'
+    elif magic_le == PCAP_MAGIC_BE:
+        endian = '>'
+    else:
+        raise ValueError(f'Unknown pcap magic: {magic_le:#x}')
+    _, _, _, _, _, snaplen, linktype = struct.unpack(endian + 'IHHIIII', hdr)
+    return endian, snaplen, linktype
+
+
+def parse_tcpdump_stats(stderr_text: str) -> tuple[int, int]:
+    received = 0
+    dropped = 0
+    for line in stderr_text.splitlines():
+        m_rx = re.search(r'(\d+)\s+packets?\s+received by filter', line)
+        if m_rx:
+            received = max(received, int(m_rx.group(1)))
+        m_dr = re.search(r'(\d+)\s+packets?\s+dropped by kernel', line)
+        if m_dr:
+            dropped = max(dropped, int(m_dr.group(1)))
+    return received, dropped
+
+
+class SessionSpool:
+    """Manages per-interface RAM-first -> /data spill storage with contiguous byte offsets."""
+
+    def __init__(self, session_id: str, ifaces: list[str], *,
+                 run_root: Path = RUN_SPOOL_ROOT, data_root: Path = DATA_SPOOL_ROOT,
+                 ram_cap: int = DEFAULT_RAM_CAP, data_floor: int = DATA_FREE_FLOOR,
+                 snaplen: int = 65535, bpf: str | None = None):
+        self.session_id = session_id
+        self.ifaces = list(ifaces)
+        self.run_root = Path(run_root)
+        self.data_root = Path(data_root)
+        self.ram_dir = self.run_root / session_id
+        self.disk_dir = self.data_root / session_id
+        self.data_floor = max(0, int(data_floor))
+        self.snaplen = int(snaplen)
+        self.bpf = bpf
+
+        self.ram_dir.mkdir(parents=True, exist_ok=True)
+        # /run is a tenth of the memory and the whole sensor needs it: never more than half of what is free.
+        self.ram_cap = max(4096, min(int(ram_cap), shutil.disk_usage(self.ram_dir).free // 2))
+        self.unsynced: set[int] = set()
+        self.sync_lock = threading.Lock()
+        self.lock = threading.Lock()
+        self.ram_files: dict[int, Path] = {}
+        self.disk_files: dict[int, Path] = {}
+        self.ram_bytes: dict[int, int] = {}
+        self.disk_bytes: dict[int, int] = {}
+        self.headers: dict[int, bytes] = {}
+        self.linktypes: dict[int, int] = {}
+        self.packets_written: dict[int, int] = {}
+        self.kernel_received: dict[int, int] = {}
+        self.kernel_dropped: dict[int, int] = {}
+        self.gaps: list[dict] = []
+        self._active_gap: dict[int, dict] = {}
+        self.gap_detected = False
+        self.complete = False
+        self.ok = True
+        self.errors: list[str] = []
+        self.pid = os.getpid()
+        self.started_at = time.time()
+
+        for idx in range(len(self.ifaces)):
+            self.ram_files[idx] = self.ram_dir / f'iface_{idx}.pcap'
+            self.disk_files[idx] = self.disk_dir / f'iface_{idx}.pcap'
+            self.ram_files[idx].write_bytes(b'')
+            if self.disk_files[idx].exists():
+                self.disk_files[idx].unlink()
+            self.ram_bytes[idx] = 0
+            self.disk_bytes[idx] = 0
+            self.packets_written[idx] = 0
+            self.kernel_received[idx] = 0
+            self.kernel_dropped[idx] = 0
+
+        self.save_status()
+
+    def total_ram_bytes(self) -> int:
+        return sum(self.ram_bytes.values())
+
+    def total_spool_bytes(self) -> int:
+        return sum(self.ram_bytes.values()) + sum(self.disk_bytes.values())
+
+    def _data_free_bytes(self) -> int:
+        return shutil.disk_usage(_existing(self.data_root)).free
+
+    def _spill_locked(self) -> bool:
+        needed = self.total_ram_bytes()
+        if needed == 0:
+            return True
+        free = self._data_free_bytes()
+        if free - needed < self.data_floor:
+            return False
+        self.disk_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(len(self.ifaces)):
+            if self.ram_bytes[idx] == 0:
+                continue
+            try:
+                self.disk_bytes[idx] += _move_to_card(self.ram_dir, self.ram_files[idx], self.disk_files[idx])
+            except OSError as error:
+                self._note_locked(f'The recording could not be written to the card: {error}')
+                return False
+            # sync_disk() waits for the card, not this: every radio waits for the lock, and in the seconds
+            # a card can take tcpdump's own buffer runs over.
+            self.unsynced.add(idx)
+            self.ram_bytes[idx] = 0
+        return True
+
+    def _note_locked(self, text: str) -> None:
+        if text not in self.errors:
+            self.errors.append(text)
+
+    def sync_disk(self) -> None:
+        with self.sync_lock:
+            with self.lock:
+                waiting, self.unsynced = self.unsynced, set()
+            for idx in waiting:
+                try:
+                    _on_card(self.disk_files[idx])
+                except OSError as error:
+                    with self.lock:
+                        self._note_locked(f'The card did not confirm the recording: {error}')
+
+    def leave_memory(self) -> None:
+        """The recording is finished: what is left of it in memory goes to the card.
+
+        Left there, it was gone after a restart. And nothing else clears /run: a few captures filled it,
+        and then no tool could start until the sensor was restarted.
+        """
+        with self.lock:
+            if not self._spill_locked():
+                self._note_locked(ONLY_IN_MEMORY.format(self.total_ram_bytes() // 1000000 + 1))
+        self.sync_disk()
+
+    def _record_gap_locked(self, idx: int, ts_val: float) -> None:
+        self.gap_detected = True
+        g = self._active_gap.get(idx)
+        if g is None:
+            g = {'iface_index': idx, 'start_ts': ts_val, 'end_ts': ts_val, 'dropped_packets': 1}
+            self._active_gap[idx] = g
+            self.gaps.append(g)
+        else:
+            g['end_ts'] = ts_val
+            g['dropped_packets'] += 1
+
+    def _close_gap_locked(self, idx: int) -> None:
+        self._active_gap.pop(idx, None)
+
+    def write_bytes(self, idx: int, data: bytes, *, is_header: bool = False,
+                    linktype: int | None = None, pkt_ts: float | None = None) -> bool:
+        with self.lock:
+            if is_header:
+                self.headers[idx] = data
+                if linktype is not None:
+                    self.linktypes[idx] = linktype
+            if self.total_ram_bytes() + len(data) > self.ram_cap:
+                if not self._spill_locked():
+                    # Still check if RAM has room on its own; if not, refuse write to preserve floor.
+                    if self.total_ram_bytes() + len(data) > self.ram_cap:
+                        self._record_gap_locked(idx, pkt_ts or time.time())
+                        return False
+            try:
+                with open(self.ram_files[idx], 'ab') as rf:
+                    rf.write(data)
+            except OSError as error:      # /run is full, by somebody else
+                if self.ram_files[idx].exists():
+                    os.truncate(self.ram_files[idx], self.ram_bytes[idx])
+                self._note_locked(f'The sensor has no memory left for the recording: {error}')
+                self._spill_locked()
+                self._record_gap_locked(idx, pkt_ts or time.time())
+                return False
+            self._close_gap_locked(idx)
+            self.ram_bytes[idx] += len(data)
+            if not is_header:
+                self.packets_written[idx] += 1
+            return True
+
+    def status_dict(self) -> dict:
+        with self.lock:
+            per_iface = []
+            for idx, iface in enumerate(self.ifaces):
+                per_iface.append({
+                    'iface_index': idx,
+                    'iface': iface,
+                    'linktype': self.linktypes.get(idx),
+                    'ram_bytes': self.ram_bytes[idx],
+                    'disk_bytes': self.disk_bytes[idx],
+                    'total_bytes': self.ram_bytes[idx] + self.disk_bytes[idx],
+                    'packets_written': self.packets_written[idx],
+                    'kernel_received': self.kernel_received[idx],
+                    'kernel_dropped': self.kernel_dropped[idx],
+                })
+            return {
+                'ok': self.ok,
+                'schema': 1,
+                'session_id': self.session_id,
+                'pid': None if self.complete else self.pid,
+                'snaplen': self.snaplen,
+                'bpf': self.bpf,
+                'started_at': self.started_at,
+                'complete': self.complete,
+                'errors': list(self.errors),
+                'spool_bytes': self.total_spool_bytes(),
+                'ram_bytes': self.total_ram_bytes(),
+                'disk_bytes': sum(self.disk_bytes.values()),
+                'kernel_received': sum(self.kernel_received.values()),
+                'kernel_dropped': sum(self.kernel_dropped.values()),
+                'gap_detected': self.gap_detected,
+                'gaps': list(self.gaps),
+                'ram_dir': str(self.ram_dir),
+                'disk_dir': str(self.disk_dir),
+                'interfaces': per_iface,
+            }
+
+    def save_status(self, durable: bool = False) -> None:
+        st = self.status_dict()
+        for folder in (self.ram_dir, self.disk_dir):
+            if folder == self.ram_dir or folder.exists():
+                try:
+                    _atomic_write_json(folder / 'status.json', st, durable and folder == self.disk_dir)
+                except OSError as error:          # no reason to end a recording
+                    with self.lock:
+                        self._note_locked(f'The state of the recording could not be written: {error}')
+
+
+def _read_exact(stream, size: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = stream.read(size - len(buf))
+        if not chunk:
+            return bytes(buf)
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _sanitize_bpf(bpf: str | None) -> str | None:
+    """Strip IPv6 zone suffixes (e.g. fe80::1%eth0 -> fe80::1) from BPF expressions."""
+    if not bpf:
+        return bpf
+    return re.sub(r'([0-9a-fA-F]*:[0-9a-fA-F:]*:[0-9a-fA-F:]*)%[A-Za-z0-9._-]+', r'\1', bpf)
+
+
+def _spawn_capture_stream(iface: str, snaplen: int, bpf: str | None, source_pcap: Path | None = None):
+    if source_pcap is not None:
+        return open(source_pcap, 'rb'), None
+    cmd = ['tcpdump', '-i', iface, '-s', str(snaplen), '-U', '-w', '-']
+    clean_bpf = _sanitize_bpf(bpf)
+    if clean_bpf:
+        cmd.append(clean_bpf)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return proc.stdout, proc
+
+
+def start_spool(session_id: str, ifaces: list[str], *, snaplen: int = 65535, bpf: str | None = None,
+                live_mux: bool = False, duration: float | None = None,
+                run_root: Path = RUN_SPOOL_ROOT, data_root: Path = DATA_SPOOL_ROOT,
+                ram_cap: int = DEFAULT_RAM_CAP, data_floor: int = DATA_FREE_FLOOR,
+                source_pcaps: dict[int, Path] | None = None,
+                mux_out=None, live_high: int = LIVE_BACKLOG_HIGH, live_low: int = LIVE_BACKLOG_LOW,
+                live_max: int = LIVE_BACKLOG_MAX, live_drain_s: float = 10) -> dict:
+    if not _valid_session(session_id):
+        return {'ok': False, 'error': f'Invalid session ID: {session_id}'}
+    if not ifaces:
+        return {'ok': False, 'error': 'At least one --iface is required'}
+    for iface in ifaces:
+        if not _valid_iface(iface):
+            return {'ok': False, 'error': f'Invalid interface name: {iface}'}
+
+    refused = _clear_memory(session_id, Path(run_root), Path(data_root), data_floor)
+    if refused:
+        return {'ok': False, 'error': refused}
+    spool = SessionSpool(session_id, ifaces, run_root=run_root, data_root=data_root,
+                         ram_cap=ram_cap, data_floor=data_floor, snaplen=snaplen, bpf=bpf)
+
+    stop_event = threading.Event()
+    readers_done = threading.Event()
+    live_queue: queue.Queue = queue.Queue()
+    live_state = {'queued_bytes': 0, 'sent_bytes': 0, 'sampled': False, 'broken': False}
+    live_skipped: set[int] = set()   # interfaces that owe the phone a sign that packets are missing
+    live_lock = threading.Lock()
+    procs_lock = threading.Lock()
+    procs: list[subprocess.Popen] = []
+
+    def _terminate_procs() -> None:
+        with procs_lock:
+            snap = list(procs)
+        for p in snap:
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
+
+    def _enqueue_live(msg_type: int, idx: int, payload: bytes) -> None:
+        if not live_mux:
+            return
+        frame = encode_wcsp_frame(msg_type, idx, payload)
+        with live_lock:
+            if live_state['broken']:
+                return
+            if msg_type != MSG_PCAP_HDR and live_state['queued_bytes'] + len(frame) > live_max:
+                live_skipped.add(idx)
+                return
+            live_skipped.discard(idx)
+            live_state['queued_bytes'] += len(frame)
+            if live_state['queued_bytes'] >= live_high:
+                live_state['sampled'] = True
+            elif live_state['queued_bytes'] <= live_low:
+                live_state['sampled'] = False
+            live_queue.put(frame)   # under the lock, so nothing is queued after _live_broke empties it
+
+    def _reader_thread(idx: int, iface: str) -> None:
+        src_path = (source_pcaps or {}).get(idx)
+        stream, proc = _spawn_capture_stream(iface, snaplen, bpf, source_pcap=src_path)
+        if proc is not None:
+            with procs_lock:
+                procs.append(proc)
+            if stop_event.is_set() and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        try:
+            hdr = _read_exact(stream, 24)
+            if len(hdr) < 24:
+                return
+            try:
+                endian, _, linktype = parse_pcap_header(hdr)
+            except ValueError:
+                return
+            spool.write_bytes(idx, hdr, is_header=True, linktype=linktype)
+            _enqueue_live(MSG_PCAP_HDR, idx, hdr)
+
+            # For subprocess capture (proc is not None), drain stdout to EOF after
+            # SIGTERM so tcpdump's final flushed packets are never lost.
+            while proc is not None or not stop_event.is_set():
+                rec_hdr = _read_exact(stream, 16)
+                if len(rec_hdr) < 16:
+                    break
+                ts_sec, ts_usec, incl_len, orig_len = struct.unpack(endian + 'IIII', rec_hdr)
+                if incl_len > 262144:
+                    break
+                pkt_bytes = _read_exact(stream, incl_len)
+                if len(pkt_bytes) < incl_len:
+                    break
+
+                # Normalize classic LE record for spool and live mux
+                norm_hdr = struct.pack('<IIII', ts_sec, ts_usec, incl_len, orig_len)
+                spool.write_bytes(idx, norm_hdr + pkt_bytes, pkt_ts=ts_sec + ts_usec * 1e-6)
+
+                if live_mux:
+                    with live_lock:
+                        # A phone resumes from the bytes it was sent, so the first packet
+                        # after a skipped one must say that the live copy has a hole.
+                        sampled = live_state['sampled'] or idx in live_skipped
+                    if sampled:
+                        hdr_len = min(incl_len, SAMPLED_HEADER_BYTES)
+                        sampled_rec = struct.pack('<IIII', ts_sec, ts_usec, hdr_len, orig_len) + pkt_bytes[:hdr_len]
+                        _enqueue_live(MSG_SAMPLED_PKT, idx, sampled_rec)
+                    else:
+                        _enqueue_live(MSG_FULL_PKT, idx, norm_hdr + pkt_bytes)
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            if proc is not None:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                stderr_text = ''
+                try:
+                    _, stderr_bytes = proc.communicate(timeout=3)
+                    stderr_text = stderr_bytes.decode(errors='replace')
+                    rx, dr = parse_tcpdump_stats(stderr_text)
+                    with spool.lock:
+                        spool.kernel_received[idx] = max(spool.kernel_received[idx], rx)
+                        spool.kernel_dropped[idx] = max(spool.kernel_dropped[idx], dr)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1)
+                    except Exception:
+                        pass
+                if idx not in spool.linktypes and proc.returncode not in (0, None, -signal.SIGTERM, -signal.SIGINT):
+                    msg = stderr_text.strip().splitlines()[-1] if stderr_text.strip() else f'tcpdump exited with {proc.returncode}'
+                    with spool.lock:
+                        spool.ok = False
+                        spool.errors.append(f'{iface}: {msg}')
+
+    out_stream = mux_out if mux_out is not None else sys.stdout.buffer
+
+    def _stats_payload(complete: bool) -> bytes:
+        st = spool.status_dict()
+        with live_lock:
+            backlog = live_state['queued_bytes']
+            sent = live_state['sent_bytes']
+            sampled = live_state['sampled']
+        payload = {
+            'spool_bytes': st['spool_bytes'],
+            'live_sent_bytes': sent,
+            'backlog_bytes': backlog,
+            'sampled_mode': sampled,
+            'kernel_drops': st['kernel_dropped'],
+            'kernel_received': st['kernel_received'],
+            'gap_detected': st['gap_detected'],
+            'complete': complete,
+        }
+        return json.dumps(payload, sort_keys=True).encode('utf-8')
+
+    def _write_live() -> None:
+        last_stats = 0.0
+        while not (readers_done.is_set() and live_queue.empty()):
+            try:
+                frame = live_queue.get(timeout=0.2)
+                out_stream.write(frame)
+                out_stream.flush()
+                with live_lock:
+                    live_state['queued_bytes'] = max(0, live_state['queued_bytes'] - len(frame))
+                    live_state['sent_bytes'] += len(frame)
+                    if live_state['queued_bytes'] <= live_low:
+                        live_state['sampled'] = False
+            except queue.Empty:
+                pass
+            now = time.monotonic()
+            if now - last_stats >= 1.0:
+                last_stats = now
+                sframe = encode_wcsp_frame(MSG_STATS, 0, _stats_payload(False))
+                out_stream.write(sframe)
+                out_stream.flush()
+                with live_lock:
+                    live_state['sent_bytes'] += len(sframe)
+
+    def _live_broke() -> None:
+        """The phone is gone. The recording goes on; nothing more is kept for the live copy."""
+        with live_lock:
+            live_state['broken'] = True
+            live_state['queued_bytes'] = 0
+            while True:
+                try:
+                    live_queue.get_nowait()
+                except queue.Empty:
+                    break
+
+    def _mux_writer_thread() -> None:
+        try:
+            _write_live()
+        except (OSError, ValueError):   # broken pipe, or a stream that was closed
+            _live_broke()
+
+    def _handle_signal(signum, frame):
+        stop_event.set()
+        _terminate_procs()
+
+    prev_int = signal.signal(signal.SIGINT, _handle_signal)
+    prev_term = signal.signal(signal.SIGTERM, _handle_signal)
+
+    threads = [threading.Thread(target=_reader_thread, args=(idx, iface), daemon=True)
+               for idx, iface in enumerate(ifaces)]
+    for t in threads:
+        t.start()
+
+    def _sync_thread() -> None:
+        while not readers_done.wait(1):
+            spool.sync_disk()
+
+    threading.Thread(target=_sync_thread, daemon=True).start()
+
+    writer = threading.Thread(target=_mux_writer_thread, daemon=True) if live_mux else None
+    if writer is not None:
+        writer.start()
+
+    try:
+        deadline = time.monotonic() + duration if duration is not None else None
+        while any(t.is_alive() for t in threads):
+            if stop_event.is_set() or (deadline is not None and time.monotonic() >= deadline):
+                stop_event.set()
+                _terminate_procs()
+                break
+            spool.save_status()
+            time.sleep(0.25)
+        for t in threads:
+            t.join(timeout=4)
+    finally:
+        stop_event.set()
+        _terminate_procs()
+        spool.leave_memory()
+        # The recording is complete and on the card now, whatever becomes of the live copy: `stop` waits for this.
+        spool.complete = True
+        spool.save_status(durable=True)
+        readers_done.set()
+        if writer is not None:
+            writer.join(timeout=live_drain_s)
+            if writer.is_alive():   # still blocked in a write; a second write would block too
+                _live_broke()
+            elif not live_state['broken']:
+                final_frame = encode_wcsp_frame(MSG_STATS, 0, _stats_payload(True))
+                try:
+                    out_stream.write(final_frame)
+                    out_stream.flush()
+                    with live_lock:
+                        live_state['sent_bytes'] += len(final_frame)
+                except (OSError, ValueError):
+                    _live_broke()
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+
+    st = spool.status_dict()
+    if not st['ok'] and not st.get('error') and st.get('errors'):
+        st['error'] = '; '.join(st['errors'])
+    st['live_broken'] = live_state['broken']
+    return st
+
+
+def fetch_spool(session_id: str, iface_index: int, offset: int = 0, compress: str = 'none',
+                *, run_root: Path = RUN_SPOOL_ROOT, data_root: Path = DATA_SPOOL_ROOT, out_stream=None) -> int:
+    if not _valid_session(session_id):
+        raise ValueError(f'Invalid session ID: {session_id}')
+    if offset < 0 or iface_index < 0:
+        raise ValueError('offset and iface-index must be non-negative')
+
+    disk_path = Path(data_root) / session_id / f'iface_{iface_index}.pcap'
+    ram_path = Path(run_root) / session_id / f'iface_{iface_index}.pcap'
+    if not disk_path.exists() and not ram_path.exists():
+        raise FileNotFoundError(f'No spool stream for session={session_id} iface_index={iface_index}')
+
+    def opened(path: Path):
+        try:
+            stream = open(path, 'rb')
+        except FileNotFoundError:
+            return None, 0
+        return stream, os.fstat(stream.fileno()).st_size
+
+    if ram_path.parent.exists():        # the capture may still run and move packets to the card meanwhile
+        with _between(ram_path.parent, fcntl.LOCK_SH):
+            (disk, disk_len), (ram, ram_len) = opened(disk_path), opened(ram_path)
+    else:
+        (disk, disk_len), (ram, ram_len) = opened(disk_path), (None, 0)
+    total_len = disk_len + ram_len
+    if offset > total_len:
+        raise ValueError(f'Requested offset {offset} exceeds available spool bytes {total_len}')
+
+    dest = out_stream if out_stream is not None else sys.stdout.buffer
+    written = 0
+
+    def emit(sink) -> None:
+        nonlocal written
+        for stream, start, end in ((disk, offset, disk_len), (ram, max(0, offset - disk_len), ram_len)):
+            if stream is None:
+                continue
+            with stream:
+                stream.seek(min(start, end))
+                while start < end and (chunk := stream.read(min(65536, end - start))):
+                    sink.write(chunk)
+                    start += len(chunk)
+                    written += len(chunk)
+
+    if compress == 'gzip':
+        with gzip.GzipFile(fileobj=dest, mode='wb', mtime=0) as gz:
+            emit(gz)
+    else:
+        emit(dest)
+    dest.flush()
+    return written
+
+
+def status_spool(session_id: str, *, run_root: Path = RUN_SPOOL_ROOT, data_root: Path = DATA_SPOOL_ROOT) -> dict:
+    if not _valid_session(session_id):
+        return {'ok': False, 'error': f'Invalid session ID: {session_id}'}
+    for candidate in (Path(run_root) / session_id / 'status.json', Path(data_root) / session_id / 'status.json'):
+        if candidate.is_file():
+            try:
+                return json.loads(candidate.read_text())
+            except ValueError:
+                pass
+    return {'ok': False, 'session_id': session_id, 'error': 'Session not found'}
+
+
+def _is_capture(pid: int, session_id: str) -> bool:
+    """Whether `pid` is still this session's capture. A status file outlives a crash and, on
+    /data, a restart, after which its pid can belong to any other process."""
+    if not Path('/proc/self/cmdline').exists():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pass
+        return True
+    try:
+        args = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+    except OSError:
+        return False
+    return session_id.encode() in args
+
+
+def _in_memory(ram: Path) -> list[Path]:
+    return [path for path in sorted(ram.glob('iface_*.pcap')) if path.stat().st_size]
+
+
+def _rescue(ram: Path, disk: Path, data_floor: int) -> str | None:
+    """Move what a capture that is over left in memory to the card. Returns why it could not."""
+    left = _in_memory(ram)
+    if not left:
+        return None
+    try:
+        with _between(ram, fcntl.LOCK_EX) as lock:      # it died in the middle of a move: what arrived is still in memory too
+            lock.seek(0)
+            for name, size in json.loads(lock.read() or '{}').items():
+                if (disk / name).exists() and (ram / name).exists():
+                    os.truncate(disk / name, size)
+            lock.truncate(0)
+        needed = sum(path.stat().st_size for path in left)
+        if shutil.disk_usage(_existing(disk)).free - needed < data_floor:
+            return ONLY_IN_MEMORY.format(needed // 1000000 + 1)
+        disk.mkdir(parents=True, exist_ok=True)
+        for path in left:
+            _move_to_card(ram, path, disk / path.name)
+            _on_card(disk / path.name)
+    except (OSError, ValueError) as error:
+        return f'The recording could not be written to the card: {error}'
+    return None
+
+
+def _record_sizes(st: dict, ram: Path, disk: Path) -> None:
+    """Put what is really there into a status, and write it to both places."""
+    def size(path: Path) -> int:
+        return path.stat().st_size if path.exists() else 0
+
+    for entry in st['interfaces']:
+        name = f"iface_{entry['iface_index']}.pcap"
+        entry['ram_bytes'], entry['disk_bytes'] = size(ram / name), size(disk / name)
+        entry['total_bytes'] = entry['ram_bytes'] + entry['disk_bytes']
+    st['ram_bytes'] = sum(e['ram_bytes'] for e in st['interfaces'])
+    st['disk_bytes'] = sum(e['disk_bytes'] for e in st['interfaces'])
+    st['spool_bytes'] = st['ram_bytes'] + st['disk_bytes']
+    for folder in (disk, ram):
+        if folder.exists():
+            _atomic_write_json(folder / 'status.json', st, folder == disk)
+
+
+def _clear_memory(starting: str, run_root: Path, data_root: Path, data_floor: int) -> str | None:
+    """Before a capture starts: earlier ones leave /run, to the card. Returns why the new one must not start.
+
+    /run belongs to the whole sensor. With the card full, every capture would keep a part of it for good.
+    """
+    refused = None
+    for name in sorted({path.parent.name for path in run_root.glob('*/status.json')} - {starting}):
+        ram, disk = run_root / name, data_root / name
+        try:
+            st = status_spool(name, run_root=run_root, data_root=data_root)
+            pid = st.get('pid')
+            if not st.get('interfaces'):
+                continue
+            if not st.get('complete'):
+                if isinstance(pid, int) and _is_capture(pid, name):
+                    continue
+                _close_dead_session(name, run_root, data_root, data_floor)
+            # The files decide, not the status: a reader can still write after the status said that nothing is left.
+            elif _in_memory(ram) and _rescue(ram, disk, data_floor) is None:
+                st['errors'] = [text for text in st.get('errors') or [] if not text.startswith(ONLY_IN_MEMORY.split('{')[0])]
+                _record_sizes(st, ram, disk)
+            left = _in_memory(ram)
+            if left:
+                # "The card is full" only when it is: /run full by somebody else stops the move too.
+                needed = sum(path.stat().st_size for path in left)
+                refused = STILL_IN_MEMORY if shutil.disk_usage(_existing(disk)).free - needed < data_floor else NOT_MOVED
+            elif (disk / 'status.json').exists():
+                shutil.rmtree(ram)
+        except OSError as error:                        # never a reason not to start
+            print(f'wc-capture-spool: {name}: {error}', file=sys.stderr)
+    return refused
+
+
+def _close_dead_session(session_id: str, run_root: Path, data_root: Path, data_floor: int = DATA_FREE_FLOOR) -> dict:
+    """The capture process died without finishing its record: write down what it left."""
+    st = status_spool(session_id, run_root=run_root, data_root=data_root)
+    if not st.get('interfaces') or st.get('complete'):
+        return st   # it finished between the two looks
+    ram, disk = Path(run_root) / session_id, Path(data_root) / session_id
+    kept = _rescue(ram, disk, data_floor) if ram.exists() else None
+    st['pid'] = None
+    st['complete'] = True
+    st['errors'] = list(st.get('errors') or []) + ['The capture process ended without being stopped', *([kept] if kept else [])]
+    _record_sizes(st, ram, disk)
+    return st
+
+
+def stop_spool(session_id: str, *, run_root: Path = RUN_SPOOL_ROOT, data_root: Path = DATA_SPOOL_ROOT,
+               timeout: float = 30.0) -> dict:
+    st = status_spool(session_id, run_root=run_root, data_root=data_root)
+    # `ok` is also false when one of several interfaces failed, and the others still record.
+    if not st.get('interfaces') or st.get('complete'):
+        return st
+    pid = st.get('pid')
+    if isinstance(pid, int) and pid > 0 and pid != os.getpid():
+        if not _is_capture(pid, session_id):
+            return _close_dead_session(session_id, run_root, data_root)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return _close_dead_session(session_id, run_root, data_root)
+    deadline = time.monotonic() + max(0.1, timeout)
+    while time.monotonic() < deadline:
+        cur = status_spool(session_id, run_root=run_root, data_root=data_root)
+        if cur.get('complete'):
+            return cur
+        time.sleep(0.05)
+    return status_spool(session_id, run_root=run_root, data_root=data_root)
+
+
+def cleanup_spool(session_id: str, *, run_root: Path = RUN_SPOOL_ROOT, data_root: Path = DATA_SPOOL_ROOT) -> dict:
+    if not _valid_session(session_id):
+        return {'ok': False, 'error': f'Invalid session ID: {session_id}'}
+    removed = []
+    for base in (Path(run_root) / session_id, Path(data_root) / session_id):
+        if base.exists():
+            shutil.rmtree(base)
+            removed.append(str(base))
+    return {'ok': True, 'session_id': session_id, 'removed': removed}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='cmd', required=True)
+
+    p_start = sub.add_parser('start', help='Start multi-interface packet capture spooler')
+    p_start.add_argument('--session', required=True)
+    p_start.add_argument('--iface', action='append', required=True)
+    p_start.add_argument('--snaplen', type=int, default=65535)
+    p_start.add_argument('--bpf', default=None)
+    p_start.add_argument('--live-mux', action='store_true')
+    p_start.add_argument('--duration', type=float, default=None)
+
+    p_fetch = sub.add_parser('fetch', help='Stream spool bytes from exact offset')
+    p_fetch.add_argument('--session', required=True)
+    p_fetch.add_argument('--iface-index', type=int, required=True)
+    p_fetch.add_argument('--offset', type=int, default=0)
+    p_fetch.add_argument('--compress', choices=('none', 'gzip'), default='none')
+
+    p_status = sub.add_parser('status', help='Get spool session status')
+    p_status.add_argument('--session', required=True)
+
+    p_stop = sub.add_parser('stop', help='Stop an active spool session gracefully')
+    p_stop.add_argument('--session', required=True)
+    p_stop.add_argument('--timeout', type=float, default=30.0, help='seconds; the rest of the recording goes to the card first')
+
+    p_cleanup = sub.add_parser('cleanup', help='Delete spool files for a session')
+    p_cleanup.add_argument('--session', required=True)
+
+    args = parser.parse_args(argv)
+    if args.cmd == 'start':
+        res = start_spool(args.session, args.iface, snaplen=args.snaplen, bpf=args.bpf,
+                          live_mux=args.live_mux, duration=args.duration)
+        if 'interfaces' not in res:             # it never started; the app shows what stands on stderr
+            print(res['error'], file=sys.stderr)
+        if not args.live_mux:
+            print(json.dumps(res, sort_keys=True))
+        elif res.get('live_broken'):
+            # Nobody reads stdout any more. A normal exit would flush it, and block or fail.
+            sys.stderr.flush()
+            os._exit(0 if res.get('ok', False) else 2)
+        return 0 if res.get('ok', False) else 2
+    if args.cmd == 'fetch':
+        try:
+            fetch_spool(args.session, args.iface_index, offset=args.offset, compress=args.compress)
+            return 0
+        except BrokenPipeError:
+            return 0
+        except (ValueError, FileNotFoundError) as err:
+            print(json.dumps({'ok': False, 'error': str(err)}), file=sys.stderr)
+            return 2
+    if args.cmd == 'status':
+        res = status_spool(args.session)
+        print(json.dumps(res, sort_keys=True))
+        return 0 if res.get('ok', False) else 2
+    if args.cmd == 'stop':
+        res = stop_spool(args.session, timeout=args.timeout)
+        print(json.dumps(res, sort_keys=True))
+        return 0 if res.get('ok', False) else 2
+    if args.cmd == 'cleanup':
+        res = cleanup_spool(args.session)
+        print(json.dumps(res, sort_keys=True))
+        return 0 if res.get('ok', False) else 2
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

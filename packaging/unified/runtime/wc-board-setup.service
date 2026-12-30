@@ -1,0 +1,21 @@
+[Unit]
+Description=Initialize WLAN Commander board and persistent identity
+After=local-fs.target systemd-udev-trigger.service
+Before=ssh.service avahi-daemon.service wc-monitor-boot.service wc-update.service wc-update-confirm.service wlanpi-core.service
+RequiresMountsFor=/data
+StartLimitIntervalSec=900
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wc-board-setup
+RemainAfterExit=yes
+TimeoutStartSec=120
+Restart=on-failure
+RestartSec=2
+# "direct": SSH, the web page and everything else that needs this wait for the next run. Otherwise one
+# failed run would cancel them for the whole start.
+RestartMode=direct
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+# MediaTek MT7927 (MT6639) Bluetooth: keep btusb away from it until its firmware exists.
+#
+# btusb asks for the file below. When it is missing, btusb resets the USB device to try again, the
+# device comes back as new, and that repeats about twice a second for ever. The file is in no
+# linux-firmware release, so the image cannot ship it. Bluetooth on this card is off without it
+# either way; its Wi-Fi is a separate interface and is not touched.
+#
+# The products are 0e8d:6639 and the six the kernel lists as the same chip (btmtk_mt6639_devs in
+# drivers/bluetooth/btmtk.c). 224/1/1 is the USB Bluetooth interface class. To use Bluetooth, put
+# the file in place and restart the sensor or plug the card in again.
+#
+# This file belongs in /usr/lib/udev/rules.d. From /etc it would be copied into the initrd, where
+# the firmware file can never exist.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ENV{INTERFACE}=="224/1/1", ENV{PRODUCT}=="e8d/6639/*|489/e0fa/*|489/e10f/*|489/e110/*|489/e116/*|489/e13a/*|13d3/3588/*", TEST!="/usr/lib/firmware/mediatek/mt7927/BT_RAM_CODE_MT6639_2_1_hdr.bin", ATTR{authorized}="0"

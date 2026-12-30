@@ -1,0 +1,24 @@
+[Unit]
+Description=WLAN Commander radio and tool resource control
+Requires=wc-board-setup.service
+After=wc-board-setup.service
+Before=wlanpi-core.service wlanpi-fpms.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/wc-tools daemon
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=wc-tools
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+# It keeps the list of who holds what. The commands themselves run in the process that asked, not here.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

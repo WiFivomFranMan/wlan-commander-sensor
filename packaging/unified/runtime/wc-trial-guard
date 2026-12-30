@@ -1,0 +1,190 @@
+#!/usr/bin/python3
+"""Go back to the previous version when an update on trial hangs.
+
+`wc-update confirm` decides about a trial, but it runs last, when the whole system has started.
+A trial that stops before that (a service that never finishes, a data partition the new version
+cannot mount, a frozen kernel) would stay there until somebody cut the power. This starts
+first and uses only Python itself and /proc. The way back is one ordinary restart: a trial that
+is not committed is never started a second time.
+
+On every other start it ends at once. A commit stops it (wc_ab.commit).
+"""
+import ctypes
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+
+# Longer than the slowest good trial: the start itself, then wc-update-confirm's 30 minutes.
+LIMIT = int(os.environ.get('WC_TRIAL_LIMIT_SECONDS') or 45 * 60)
+# A return that waits for a capture may wait this long, no longer: a LAN server that starts by itself never ends.
+BUSY_LIMIT = 6 * 3600
+PENDING = 'data/wlan-commander/update/pending-tryboot.json'
+RETURNING = ('wc-userlayer-rollback.service', 'wc-userlayer-handback.service')
+ENV_BYTES, ENV_OFFSETS = 128 * 1024, (16 * 1024 ** 2, 17 * 1024 ** 2)       # layout.py
+
+
+def log(text):
+    print('wc-trial-guard: ' + text, flush=True)
+
+
+def environment(disk):
+    """The slot record as fw_printenv reads it: the newer of the copies whose checksum is right."""
+    copies = []
+    with open(disk, 'rb', buffering=0) as stream:
+        for offset in ENV_OFFSETS:
+            data = os.pread(stream.fileno(), ENV_BYTES, offset)
+            if len(data) == ENV_BYTES and struct.unpack_from('<I', data)[0] == zlib.crc32(data[5:]):
+                copies.append(data)
+    if not copies:
+        raise ValueError('no valid slot record')
+    newest = copies[-1] if len(copies) == 2 and (copies[1][4] - copies[0][4]) % 256 == 1 else copies[0]
+    return dict(item.decode(errors='replace').split('=', 1)
+                for item in newest[5:].split(b'\0\0', 1)[0].split(b'\0') if b'=' in item)
+
+
+def root_disk(root=Path('/')):
+    """The disk that holds the running system: /sys/dev/block/179:5 is .../mmcblk0/mmcblk0p5."""
+    device = os.stat(root).st_dev
+    return '/dev/' + Path(f'/sys/dev/block/{os.major(device)}:{os.minor(device)}').resolve().parent.name
+
+
+def on_trial(root=Path('/'), disk=None):
+    """Whether this start is the one try of an update. Raspberry Pi firmware says so itself."""
+    flag = root / 'proc/device-tree/chosen/bootloader/tryboot'
+    if flag.exists():
+        return int.from_bytes(flag.read_bytes(), 'big') == 1
+    words = dict(w.split('=', 1) for w in (root / 'proc/cmdline').read_text().split() if '=' in w)
+    values = environment(disk or root_disk(root))
+    return (values.get('upgrade_available') == '1' and values.get('bootcount') == '1' and
+            values.get('wc_trial') == words.get('wc.slot') != values.get('wc_committed'))
+
+
+class Watchdog(threading.Thread):
+    """The board's own timer: it restarts the board if this program stops running with the rest.
+
+    In a thread, because the main one waits for systemctl, which waits for the card.
+    """
+    SETTIMEOUT = 0xC0045706         # WDIOC_SETTIMEOUT
+
+    def __init__(self, path='/dev/watchdog0'):
+        super().__init__(daemon=True)
+        self.path, self.fd, self.done, self.lock = path, None, threading.Event(), threading.Lock()
+
+    def open(self):
+        """The driver can be a module that is loaded later, so this is tried until it works."""
+        try:
+            self.fd = os.open(self.path, os.O_WRONLY | os.O_CLOEXEC)
+        except OSError:
+            return
+        try:
+            fcntl.ioctl(self.fd, self.SETTIMEOUT, struct.pack('i', 60))
+        except OSError:
+            pass                    # the Cubie A7Z's timer ends at 16 s; its own setting stays
+        log('the hardware watchdog is on for this trial')
+
+    def run(self):
+        while not self.done.wait(4):
+            with self.lock:
+                if self.fd is None and not self.done.is_set():
+                    self.open()
+                if self.fd is not None:
+                    os.write(self.fd, b'\0')
+
+    def release(self):
+        self.done.set()
+        with self.lock:                 # nothing may be written after the V
+            if self.fd is not None:
+                os.write(self.fd, b'V')     # the agreed way to say that this close is meant
+                os.close(self.fd)
+                self.fd = None
+
+
+def active(*units):
+    try:
+        return subprocess.run(['systemctl', 'is-active', '--quiet', *units], timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def record(reason, path):
+    """For the version this returns to, which tells the owner (wc-update trial_ended)."""
+    try:
+        value = json.loads(path.read_text())
+        if value.get('failed'):
+            return
+        with tempfile.NamedTemporaryFile('w', dir=path.parent, prefix='.' + path.name, delete=False) as stream:
+            json.dump(dict(value, failed=reason), stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(stream.name, path)
+    except (OSError, ValueError, AttributeError) as error:
+        log(f'the reason could not be recorded: {error}')
+
+
+def wait_for_a_reason(limit=LIMIT, uptime=lambda: time.clock_gettime(time.CLOCK_BOOTTIME), pause=lambda: time.sleep(10)):
+    """Returns when this trial has to end. A commit ends this program instead."""
+    while True:
+        if active('emergency.target', 'rescue.target'):
+            return 'it stopped while starting and asked for repair'
+        # A trial that failed its checks restarts by itself when no capture is running.
+        now = uptime()
+        if now > limit and (now > BUSY_LIMIT or not active(*RETURNING)):
+            # Follows "it did not pass its checks:" (wc-update trial_ended).
+            return f'they were not finished {limit // 60} minutes after it started'
+        pause()
+
+
+def restart(watchdog):
+    for command, patience in ((['systemctl', 'reboot'], 180), (['systemctl', 'reboot', '--force', '--force'], 30)):
+        try:
+            subprocess.run(command, timeout=60)
+        except (OSError, subprocess.SubprocessError) as error:
+            log(f'{command}: {error}')
+        time.sleep(patience)
+    watchdog.done.set()                 # no more signs of life: the board restarts itself
+    for key in 'sub':
+        Path('/proc/sysrq-trigger').write_text(key)
+        time.sleep(2)
+
+
+def main():
+    try:
+        if not on_trial():
+            return
+    except (OSError, ValueError) as error:
+        log(f'cannot tell whether this is a trial, so it is treated as none: {error}')
+        return
+    log(f'an update is on trial; the previous version returns if it is not confirmed within {LIMIT // 60} minutes')
+    ctypes.CDLL(None).mlockall(3)       # keep running when the card does not answer
+    panic = Path('/proc/sys/kernel/panic')
+    before = panic.read_text()
+    panic.write_text('10\n')            # a kernel that stops restarts, instead of staying stopped
+    watchdog = Watchdog()
+
+    def committed(_signal, _frame):
+        watchdog.release()
+        panic.write_text(before)
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, committed)
+    watchdog.start()
+    reason = wait_for_a_reason()
+    log(f'going back to the previous version. Its checks: {reason}')
+    record(reason, Path('/') / PENDING)
+    restart(watchdog)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as failure:
+        # Not a failed service: that alone would send a good update back.
+        log(f'stopped without watching this trial: {type(failure).__name__}: {failure}')

@@ -1,0 +1,22 @@
+{
+  "active": false,
+  "bytes": 243945472,
+  "data_free": 3000000000,
+  "enabled": false,
+  "filename": "wlan-commander-monitoring-1.0.0-arm64.squashfs",
+  "installed": false,
+  "progress": {
+    "error": "This file is not the monitoring add-on pinned by this firmware (version 1.0.0); it was deleted and nothing was installed",
+    "received": 1048576,
+    "state": "failed",
+    "time": 1760918400.0,
+    "total": 243945472
+  },
+  "relay_dir": "/data/home/wlanpi",
+  "schema": 1,
+  "sha256": "8a18b578049a6430a1475dd44cfd883afe591d9158b5c2d483642d4884396de4",
+  "space_required": 780816384,
+  "unpacked_bytes": 999282001,
+  "url": "https://github.com/WiFivomFranMan/wlan-commander-sensor/releases/download/monitoring-addon-v1.0.0/wlan-commander-monitoring-1.0.0-arm64.squashfs",
+  "version": "1.0.0"
+}

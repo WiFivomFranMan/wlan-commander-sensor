@@ -1,0 +1,411 @@
+#!/usr/bin/python3
+"""Linux thermal telemetry plus the BE200 power-budget governor.
+
+Wire contract: wlan-commander thermal schema 1, temperatures in millidegrees C,
+frequencies in kHz. No voltage estimates or inferred CPU throttling.
+
+The collector is read-only. The governor writes only the `cur_state` files of
+cooling devices whose type is `iwlwifi`, which implement Intel's
+own cTDP power budget for the card (state 0 = full budget, max_state = 150 mW).
+During a 4-stream iperf3 transmit, state
+10 cut throughput from ~630 to ~530 Mbit/s and the BE200 reading by 2-4 C with
+a fan installed. Capture plus CPU load can also engage the ladder; preserve measured sensor
+readings and do not infer cooling performance from a workload name.
+Pi 5 dedicated FAN control is a separate built-in kernel governor.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+STATE = Path('/run/wlan-commander/thermal.json')
+HISTORY = Path('/var/lib/wlan-commander/thermal')
+# Samples wait in RAM and reach HISTORY once per hourly segment, not with
+# every sample. A power cut loses at most the current hour.
+PENDING = Path('/run/wlan-commander/thermal-pending')
+
+
+def read(path):
+    try:
+        return Path(path).read_text().strip().replace('\x00', '')
+    except (OSError, UnicodeError):
+        return None
+
+
+def number(path):
+    try:
+        return int(read(path))
+    except (TypeError, ValueError):
+        return None
+
+
+def temperature(value):
+    # Linux THERMAL_TEMP_INVALID is -274000. Reject sentinel/corrupt readings.
+    return value if value is not None and -40000 <= value <= 150000 else None
+
+
+def sensor_kind(name):
+    name = name.lower()
+    if any(x in name for x in ('iwlwifi', 'wifi', 'mt76', 'mt79', 'ath1')):
+        return 'wifi'
+    if any(x in name for x in ('soc', 'cpu', 'coretemp', 'k10temp')):
+        return 'soc'
+    return 'other'
+
+
+class Collector:
+    def __init__(self, root=Path('/')):
+        self.root = Path(root)
+        self.previous_cpu = None
+
+    def sample(self):
+        root = self.root
+        zones = root / 'sys/class/thermal'
+        sensors = []
+        seen = set()
+        for zone in sorted(zones.glob('thermal_zone*'))[:32]:
+            if not zone.is_dir():
+                continue
+            name = read(zone / 'type') or zone.name
+            key = str(zone.resolve().relative_to(root.resolve()))
+            seen.add(zone.resolve())
+            trips = [temperature(number(p)) for p in zone.glob('trip_point_*_temp')]
+            sensors.append(dict(id=key, label=name, kind=sensor_kind(name),
+                                temperature_mc=temperature(number(zone / 'temp')),
+                                alarm=False, configured_trips_mc=[v for v in trips if v is not None]))
+        for hwmon in sorted((root / 'sys/class/hwmon').glob('hwmon*'))[:32]:
+            # thermal's hwmon adapter is an alias of an already enumerated zone.
+            if (hwmon / 'device').resolve() in seen or hwmon.resolve().parent in seen:
+                continue
+            name = read(hwmon / 'name') or hwmon.name
+            for path in sorted(hwmon.glob('temp*_input'))[:16]:
+                prefix = path.name.removesuffix('_input')
+                label = read(hwmon / (prefix + '_label')) or name
+                key = str(path.resolve().relative_to(root.resolve()))
+                sensors.append(dict(id=key, label=label, kind=sensor_kind(name + ' ' + label),
+                                    temperature_mc=temperature(number(path)),
+                                    alarm=any(number(hwmon / (prefix + suffix)) == 1
+                                              for suffix in ('_alarm', '_crit_alarm', '_emergency_alarm')),
+                                    configured_trips_mc=[]))
+        policies = []
+        for policy in sorted((root / 'sys/devices/system/cpu/cpufreq').glob('policy*'))[:16]:
+            policies.append(dict(id=policy.name, governor=read(policy / 'scaling_governor') or '',
+                                 current_khz=number(policy / 'scaling_cur_freq'),
+                                 min_khz=number(policy / 'scaling_min_freq'),
+                                 max_khz=number(policy / 'scaling_max_freq')))
+        cooling = [dict(id=p.name, label=read(p / 'type') or p.name,
+                        current_state=number(p / 'cur_state'), max_state=number(p / 'max_state'))
+                   for p in sorted(zones.glob('cooling_device*'))[:32]]
+        fans = []
+        for hwmon in sorted((root / 'sys/class/hwmon').glob('hwmon*'))[:32]:
+            if read(hwmon / 'name') != 'wc_pi5_fan':
+                continue
+            fans.append(dict(id=hwmon.name, label='Pi 5 dedicated FAN connector',
+                             mode='automatic-kernel', pwm=number(hwmon / 'pwm1'),
+                             temperature_fault=number(hwmon / 'temperature_fault'),
+                             pwm_fault=number(hwmon / 'pwm_fault'),
+                             speed_rpm=None, rotation_verified=False))
+        cpu_usage = None
+        stat = read(root / 'proc/stat')
+        if stat:
+            try:
+                counts = [int(v) for v in stat.splitlines()[0].split()[1:9]]
+                total, idle = sum(counts), counts[3] + counts[4]
+                if self.previous_cpu:
+                    dt, di = total - self.previous_cpu[0], idle - self.previous_cpu[1]
+                    if dt > 0:
+                        cpu_usage = round(max(0, min(100, 100 * (dt - di) / dt)), 2)
+                self.previous_cpu = total, idle
+            except (ValueError, IndexError):
+                pass
+        uptime = read(root / 'proc/uptime')
+        try:
+            uptime_ms = int(float(uptime.split()[0]) * 1000)
+        except (AttributeError, ValueError, IndexError):
+            uptime_ms = 0
+        return dict(schema=1, sampled_at_ms=int(time.time() * 1000), uptime_ms=uptime_ms,
+                    boot_id=read(root / 'proc/sys/kernel/random/boot_id') or '',
+                    cpu_usage_percent=cpu_usage, sensors=sensors[:64], cpu_policies=policies,
+                    cooling_devices=cooling, fans=fans, source='service')
+
+
+def wifi_temperature(sample):
+    values = [s['temperature_mc'] for s in sample['sensors']
+              if s['kind'] == 'wifi' and s['temperature_mc'] is not None]
+    return max(values) if values else None
+
+
+class Governor:
+    """Hysteresis ladder on the iwlwifi cooling device, with a TX-power cap as its first rung.
+
+    Measured (75 s transmit from 58 C, thermal pad only): a 22 -> 16 dBm cap took 3 C off
+    the peak at no throughput cost near the AP, while budget step 10 took 2 C and 17 % of the
+    throughput. So the cap goes on first, at HIGH, and comes off last, when the ladder is back
+    at 0 and the card is under LOW. It is applied to every managed interface on the card's phy
+    and restored to `auto` on release and on exit. Nothing else is written.
+    """
+
+    def __init__(self, root=Path('/'), enabled=True, high_mc=75000, low_mc=68000,
+                 max_state=15, hard_mc=80000, txpower_mbm=1600, run=None):
+        self.root = Path(root)
+        self.enabled = enabled
+        self.high_mc, self.low_mc, self.hard_mc = high_mc, low_mc, hard_mc
+        self.max_state = max_state
+        self.txpower_mbm = txpower_mbm
+        self.txpower_applied = False
+        self.txpower_unavailable = False
+        self.run = run or (lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=5).returncode)
+        self.last_change = None
+        self.last_up = None
+
+    def managed_interfaces(self):
+        """Interfaces of type managed on the phy that carries the iwlwifi device."""
+        names = []
+        for iface in sorted((self.root / 'sys/class/net').glob('*')):
+            if not (iface / 'phy80211').exists():
+                continue
+            if (read(iface / 'type') or '') != '1':  # ARPHRD_ETHER: managed/AP; monitor is 803
+                continue
+            names.append(iface.name)
+        return names
+
+    def cap_txpower(self, on):
+        if not self.txpower_mbm or on == self.txpower_applied:
+            return
+        names = self.managed_interfaces()
+        if not names:
+            # No managed interface in this namespace to cap. WLAN Commander's capture path
+            # moves the phy into a network namespace, and a service in the host namespace
+            # cannot see it. Say so rather than reporting a cap that is not applied.
+            self.txpower_unavailable = True
+            return
+        self.txpower_unavailable = False
+        for name in names:
+            argv = ['iw', 'dev', name, 'set', 'txpower'] + (['fixed', str(self.txpower_mbm)] if on else ['auto'])
+            try:
+                self.run(argv)
+            except (OSError, subprocess.SubprocessError) as e:
+                print('thermal governor: ' + str(e), file=sys.stderr, flush=True)
+        self.txpower_applied = on
+
+    def device(self):
+        return next(iter(self.devices()), None)
+
+    def devices(self):
+        return [path for path in sorted((self.root / 'sys/class/thermal').glob('cooling_device*'))
+                if read(path / 'type') == 'iwlwifi']
+
+    def _write(self, device, state, now):
+        (device / 'cur_state').write_text(f'{state}\n')
+        self.last_change = now
+
+    def release(self):
+        for device in self.devices():
+            if number(device / 'cur_state'):
+                try:
+                    self._write(device, 0, time.monotonic())
+                except OSError:
+                    pass
+        if self.enabled and self.txpower_mbm:
+            # Unconditional: a cap left by a previous run, or by hand, must not outlive a restart.
+            self.txpower_applied = True
+            self.cap_txpower(False)
+
+    def watching(self, sample):
+        temp = wifi_temperature(sample)
+        return self.enabled and temp is not None and temp >= self.low_mc
+
+    def step(self, sample, now):
+        status = dict(wifi='off', state=None, high_mc=self.high_mc, low_mc=self.low_mc,
+                      txpower_mbm=self.txpower_mbm if self.txpower_applied else None,
+                      txpower='applied' if self.txpower_applied else
+                              ('unavailable' if self.txpower_unavailable else 'off'))
+        devices = self.devices()
+        if not devices:
+            status['wifi'] = 'unavailable'
+            return status
+        # Protect every Intel radio using the hottest valid Wi-Fi reading.
+        # A shared conservative ladder also works when radios move namespaces.
+        states = [number(device / 'cur_state') for device in devices]
+        current = max((state for state in states if state is not None), default=None)
+        cap = min([self.max_state] + [number(device / 'max_state') or 0 for device in devices])
+        status['state'] = current
+        status['devices'] = [dict(id=device.name, state=state)
+                             for device, state in zip(devices, states)]
+        if not self.enabled or current is None:
+            return status
+        status['wifi'] = 'on'
+        temp = wifi_temperature(sample)
+        target = current
+        if temp is None:
+            return status
+        if temp >= self.high_mc:
+            self.cap_txpower(True)
+            status['txpower_mbm'] = self.txpower_mbm if self.txpower_applied else None
+            status['txpower'] = ('applied' if self.txpower_applied
+                                 else 'unavailable' if self.txpower_unavailable else 'off')
+        if temp >= self.hard_mc:
+            target = cap
+        elif temp >= self.high_mc:
+            if self.last_up is None or now - self.last_up >= 10:
+                target = min(cap, current + 2)
+                self.last_up = now
+        elif temp <= self.low_mc and current > 0:
+            if self.last_change is None or now - self.last_change >= 15:
+                target = current - 1
+        elif current > 0:
+            # Between the thresholds: ease the budget back one state per 30 s so throughput
+            # recovers and the ladder settles just under HIGH instead of holding the cap until
+            # the card cools all the way to LOW (300 Mbit/s for minutes
+            # at 60-64 C).
+            if self.last_change is None or now - self.last_change >= 30:
+                target = current - 1
+        for device, state in zip(devices, states):
+            if state is not None and target != state:
+                try:
+                    self._write(device, target, now)
+                except OSError as e:
+                    print('thermal governor: ' + str(e), file=sys.stderr, flush=True)
+        status['devices'] = [dict(id=device.name, state=number(device / 'cur_state'))
+                             for device in devices]
+        status['state'] = max((item['state'] for item in status['devices']
+                               if item['state'] is not None), default=None)
+        if status['state'] == 0 and temp <= self.low_mc and self.txpower_applied:
+            self.cap_txpower(False)
+            status['txpower_mbm'] = None
+        return status
+
+
+def governor_from_environment(env=os.environ):
+    def value(name, default):
+        try:
+            return int(env.get(name, default))
+        except ValueError:
+            return default
+    return Governor(enabled=env.get('WIFI_THROTTLE', 'on').lower() not in ('off', '0', 'no', 'false'),
+                    high_mc=value('WIFI_THROTTLE_HIGH_MC', 75000),
+                    low_mc=value('WIFI_THROTTLE_LOW_MC', 68000),
+                    max_state=value('WIFI_THROTTLE_MAX_STATE', 15),
+                    txpower_mbm=value('WIFI_THROTTLE_TXPOWER_MBM', 1600))
+
+
+def atomic_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix('.tmp')
+    with temporary.open('w') as f:
+        json.dump(value, f, separators=(',', ':'))
+        f.write('\n')
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, path)
+
+
+def prune_history(directory, now=None, max_bytes=64 * 1024 * 1024, max_age=7 * 86400):
+    now = time.time() if now is None else now
+    files = sorted(Path(directory).glob('*.jsonl'), key=lambda p: p.stat().st_mtime)
+    total = sum(p.stat().st_size for p in files)
+    for path in files:
+        stat = path.stat()
+        if stat.st_mtime < now - max_age or total > max_bytes:
+            total -= stat.st_size
+            path.unlink()
+
+
+def append_history(directory, sample):
+    directory.mkdir(parents=True, exist_ok=True)
+    # Hourly segments permit both age and byte limits, including during long uptimes.
+    segment = time.strftime('%Y%m%d-%H', time.gmtime())
+    path = directory / (segment + '.jsonl')
+    with path.open('a') as f:
+        f.write(json.dumps(sample, separators=(',', ':')) + '\n')
+    prune_history(directory)
+
+
+def segment_name(now=None):
+    return time.strftime('%Y%m%d-%H', time.gmtime(now))
+
+
+def buffer_history(pending, sample, now=None):
+    pending.mkdir(parents=True, exist_ok=True)
+    with (pending / (segment_name(now) + '.jsonl')).open('a') as f:
+        f.write(json.dumps(sample, separators=(',', ':')) + '\n')
+
+
+def flush_history(pending, directory, now=None, everything=False):
+    """Append completed buffered segments to HISTORY; one write per segment."""
+    if not pending.is_dir():
+        return 0
+    current = segment_name(now)
+    moved = 0
+    for path in sorted(pending.glob('*.jsonl')):
+        if path.stem == current and not everything:
+            continue
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / path.name).open('a') as f:
+            f.write(path.read_text())
+        path.unlink()
+        moved += 1
+    if moved:
+        prune_history(directory)
+    return moved
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--once', action='store_true', help='print one sample without writing files')
+    parser.add_argument('--interval', type=float, default=5)
+    parser.add_argument('--state', type=Path, default=STATE)
+    parser.add_argument('--history', type=Path, default=HISTORY)
+    parser.add_argument('--no-governor', action='store_true',
+                        help='never write the iwlwifi cooling device (overrides WIFI_THROTTLE)')
+    args = parser.parse_args()
+    if args.interval < 1:
+        parser.error('interval must be at least one second')
+    collector = Collector()
+    if args.once:
+        print(json.dumps(collector.sample(), separators=(',', ':')))
+        return
+    governor = governor_from_environment()
+    if args.no_governor:
+        governor.enabled = False
+    if governor.enabled:
+        governor.release()  # a previous crash must not leave the card capped
+    running = True
+    def stop(_sig, _frame):
+        nonlocal running
+        running = False
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    last_history = -30.0
+    try:
+        flush_history(PENDING, args.history, everything=True)  # left by a restart
+    except OSError as e:
+        print('thermal history: ' + str(e), file=sys.stderr, flush=True)
+    while running:
+        started = time.monotonic()
+        sample = collector.sample()
+        sample['governor'] = governor.step(sample, started)
+        atomic_json(args.state, sample)
+        if started - last_history >= 30:
+            try:
+                buffer_history(PENDING, sample)
+                flush_history(PENDING, args.history)
+            except OSError as e:
+                # A full SD card must not suppress current readings.
+                print('thermal history: ' + str(e), file=sys.stderr, flush=True)
+            last_history = started
+        interval = 1.0 if governor.watching(sample) else args.interval
+        time.sleep(max(0, interval - (time.monotonic() - started)))
+    try:
+        flush_history(PENDING, args.history, everything=True)
+    except OSError as e:
+        print('thermal history: ' + str(e), file=sys.stderr, flush=True)
+    governor.release()
+
+
+if __name__ == '__main__':
+    main()

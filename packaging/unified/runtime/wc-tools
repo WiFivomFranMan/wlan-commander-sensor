@@ -1,0 +1,141 @@
+#!/opt/wlanpi-core/bin/python
+"""Resource-aware entry point shared by the panel, core API and SSH clients."""
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import sys
+import subprocess
+
+sys.path.insert(0, '/usr/local/lib/wc-unified')
+from wc_resources import BusyError, call, serve
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('daemon', 'mode-status', 'mode-set', 'start', 'stop', 'worker', 'capabilities', 'status', 'acquire', 'release', 'validate', 'guard', 'run', 'launch', 'hold'))
+    parser.add_argument('--interface')
+    parser.add_argument('--tool', choices=('profiler', 'kismet', 'scanner', 'capture'))
+    parser.add_argument('--frequency', type=int)
+    parser.add_argument('--mode', choices=('classic', 'hotspot', 'wconsole', 'server', 'bridge'))
+    parser.add_argument('--config', type=Path)
+    parser.add_argument('--resource', action='append', default=[])
+    parser.add_argument('--owner', default='Commander capture')
+    parser.add_argument('--token')
+    # Split explicitly so options before '--' are parsed normally.
+    args = sys.argv[1:]
+    command = []
+    if '--' in args:
+        split = args.index('--')
+        command, args = args[split + 1:], args[:split]
+    args = parser.parse_args(args)
+    if os.geteuid() != 0:
+        parser.error('run through sudo; resource control is root-only')
+    if args.action == 'daemon':
+        asyncio.run(serve())
+        return
+    if args.action in ('mode-status', 'mode-set'):
+        import wc_modes
+        request = dict(op='status')
+        if args.action == 'mode-set':
+            if args.config:
+                config = json.loads(args.config.read_text())
+            elif args.mode:
+                from wc_panel_modes import configuration
+                config = configuration(args.mode)
+            else:
+                parser.error('mode-set requires --mode or --config')
+            request = dict(op='change', config=config)
+        print(json.dumps(wc_modes.call(request)))
+        return
+    if args.action in ('start', 'stop', 'worker'):
+        import wc_jobs
+        if not args.tool or (args.action == 'start' and not args.interface):
+            parser.error('tool and, for start, interface are required')
+        if args.action == 'worker':
+            sys.exit(wc_jobs.worker(args.tool))
+        result = wc_jobs.start(args.tool, args.interface, args.frequency) if args.action == 'start' else wc_jobs.stop(args.tool)
+        print(json.dumps(result))
+        return
+    if args.action == 'capabilities':
+        from wc_capabilities import capabilities
+        print(json.dumps(capabilities()))
+        return
+    if args.interface:
+        if '/' in args.interface or args.interface in ('.', '..'):
+            parser.error('invalid interface')
+        phy = Path('/sys/class/net') / args.interface / 'phy80211'
+        if not phy.exists():
+            parser.error('interface has no physical radio')
+        args.resource.append(phy.resolve().name)
+    if args.action == 'hold':
+        if not args.token or command:
+            parser.error('hold requires a token and no command')
+        import ctypes
+        import signal
+        parent = os.getppid()
+        # An API worker crash must not leave a reservation attached to a live orphan.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), 'cannot bind reservation to parent lifetime')
+        if os.getppid() != parent:
+            raise ValueError('reservation parent exited')
+        call(dict(op='validate', token=args.token, resources=args.resource))
+        call(dict(op='attach', token=args.token))
+        print('ready', flush=True)
+        while True:
+            signal.pause()
+    if args.action == 'launch':
+        if not args.token or not command:
+            parser.error('launch requires a token and a command after --')
+        call(dict(op='validate', token=args.token, resources=args.resource))
+        # CLOEXEC closes the reply pipe only after exec succeeds. An attach or
+        # exec failure is returned to the SSH caller, never reported as started.
+        read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
+        pid = os.fork()
+        if pid == 0:
+            os.close(read_fd)
+            try:
+                os.setsid()
+                with open('/dev/null', 'r+b', buffering=0) as null:
+                    for fd in (0, 1, 2):
+                        os.dup2(null.fileno(), fd)
+                call(dict(op='attach', token=args.token))
+                os.execvp(command[0], command)
+            except Exception as error:
+                os.write(write_fd, str(error).encode()[:4096])
+                os._exit(1)
+        os.close(write_fd)
+        with os.fdopen(read_fd, 'rb') as reply:
+            error = reply.read(4096)
+        if error:
+            os.waitpid(pid, 0)
+            raise ValueError(error.decode(errors='replace'))
+        print(pid)
+        return
+    if args.action in ('guard', 'run'):
+        if not command:
+            parser.error('a command after -- is required')
+        token = args.token
+        if not token:
+            if args.action == 'guard':
+                parser.error('guard requires a reservation token')
+            token = call(dict(op='acquire', resources=args.resource, owner=args.owner))['token']
+        call(dict(op='validate', token=token, resources=args.resource))
+        if args.action == 'run':
+            call(dict(op='attach', token=token))
+        else:
+            call(dict(op='guard', token=token, resources=args.resource))
+        # No wrapper process: the daemon tracks this PID through exec and exit.
+        os.execvp(command[0], command)
+    request = dict(op=args.action, resources=args.resource, owner=args.owner, token=args.token)
+    print(json.dumps(call(request)))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"wc-tools: {error}", file=sys.stderr)
+        sys.exit(75 if isinstance(error, BusyError) else 1)

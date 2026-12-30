@@ -1,0 +1,8 @@
+#!/usr/bin/python3
+import sys
+sys.path.insert(0, '/usr/local/lib/wc-unified')
+from wc_package_storage import main
+try:
+    main()
+except (ValueError, OSError) as error:
+    raise SystemExit(str(error))

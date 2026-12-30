@@ -1,0 +1,13 @@
+[Unit]
+Description=WLAN Commander change of the management Wi-Fi network
+# Started by the console (wc_wifi.join), never at boot.
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_wifi.py run
+# Runs however the change ended, also when it crashed: an unconfirmed network is left again. It also
+# tells the console that the change is over, as the last thing of all: only then can the next one start.
+ExecStopPost=/usr/bin/python3 /usr/local/lib/wc-unified/wc_wifi.py restore
+UMask=0077
+# Longer than wc_wifi.reload() waits for a driver that hangs, or the end is never told.
+TimeoutStopSec=60

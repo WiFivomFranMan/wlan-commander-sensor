@@ -1,0 +1,39 @@
+#!/usr/bin/python3
+"""Keep the package update contract, refusing legacy or incompatible packages."""
+import os
+import fcntl
+from pathlib import Path
+import sys
+import tempfile
+
+sys.path.insert(0, '/usr/local/lib/wc-unified')
+import wc_ab as ab
+import wc_eeprom_guard
+
+if os.geteuid() != 0 or len(sys.argv) != 2:
+    sys.exit('usage (root): wc-install-deb <signed-package.deb>')
+lock = open('/run/lock/wc-ab.lock', 'a')
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+wc_eeprom_guard.require_clear()
+state = ab.boot_state()
+if state['active_set'] != state['default_set'] or state['is_tryboot']:
+    sys.exit('finish or revert the current trial before a package update')
+source = Path(sys.argv[1]).resolve(strict=True)
+if not source.is_file():
+    sys.exit('package must be a regular file')
+with tempfile.TemporaryDirectory(prefix='.package-', dir=ab.STATE) as directory:
+    package = Path(directory) / 'candidate.deb'
+    ab.private_copy(source, package, 1024**3)
+    ab.private_copy(str(source) + '.sig', str(package) + '.sig', 16384)
+    if Path(str(source) + '.p7').is_file():
+        ab.private_copy(str(source) + '.p7', str(package) + '.p7', 1024**2)
+    ab.run(ab.VERIFIER, package, str(package) + '.sig')
+    expected = {'Package': ab.contract.PRODUCT, 'X-WC-Product': ab.contract.PRODUCT,
+                'X-WC-Layout': ab.contract.LAYOUT, 'X-WC-Bootloader-ABI': ab.contract.BOOT_ABI,
+                'X-WC-Kernel-Release': ab.contract.KERNEL,
+                'X-WC-Supported-Boards': ','.join(ab.contract.BOARDS)}
+    for field, value in expected.items():
+        if ab.output('dpkg-deb', '--field', package, field) != value:
+            sys.exit('incompatible package metadata: ' + field)
+    ab.persist_login()
+    ab.run('/usr/local/bin/wc-install-deb.sh', package)

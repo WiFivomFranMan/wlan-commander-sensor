@@ -1,0 +1,12 @@
+[Unit]
+Description=Verify WLAN Commander CPU ceiling
+After=armbian-hardware-optimize.service
+Wants=armbian-hardware-optimize.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wc-cpu-limit-check
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

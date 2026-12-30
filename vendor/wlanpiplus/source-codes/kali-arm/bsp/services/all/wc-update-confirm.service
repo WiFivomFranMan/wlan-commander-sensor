@@ -1,0 +1,28 @@
+[Unit]
+Description=Confirm a trybooted WLAN Commander image, or let the firmware revert it
+# This start may be the one try of a new version. If it is healthy, it is kept. If not, this asks for one
+# restart, and the previous version starts. There is nothing to repair. If this never runs or crashes,
+# wc-trial-guard asks for the restart.
+#
+# Late on purpose: it asks whether wlanpi-core answers and the radios are there.
+After=multi-user.target network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/wlan-commander-release
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/default/wc-update
+ExecStart=/usr/local/sbin/wc-update confirm
+# It waits for wlanpi-core, and a slow commit must not be stopped half way. With an update prepared by an old
+# version it first collects the owner's packages (wc-userlayer prepare).
+TimeoutStartSec=1800
+# No Restart=: a second try can't give another answer. And never restart this unit from a package: it would
+# run on an ordinary start, do nothing, and then count as done when the real trial comes.
+RuntimeDirectory=wlan-commander
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+StandardOutput=journal
+
+[Install]
+WantedBy=multi-user.target

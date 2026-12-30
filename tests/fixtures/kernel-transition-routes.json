@@ -1,0 +1,350 @@
+{
+  "catalogue": {
+    "checked_at": "2026-10-31",
+    "wlan-commander-sensor": {
+      "version": "2.1.42",
+      "download_url": "https://example.test/sensor-2.1.42-ota.img.xz",
+      "sig_url": "https://example.test/sensor-2.1.42-ota.img.xz.sig",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size_bytes": 100,
+      "minimum_supported_version": "2.1.38",
+      "channel": "beta",
+      "kernel_bridge": {
+        "schema": 1,
+        "source_versions": [
+          "2.1.36",
+          "2.1.37"
+        ],
+        "source_kernel": "7.3.0-rc1+",
+        "target_kernel": "7.3.0+",
+        "qualified_boards": [
+          "nanopi-zero2",
+          "wlanpi-pro"
+        ],
+        "prerequisite": {
+          "version": "2.1.42",
+          "download_url": "https://example.test/sensor-2.1.42-kernelbridge10.deb",
+          "sig_url": "https://example.test/sensor-2.1.42-kernelbridge10.deb.sig",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "size_bytes": 100,
+          "minimum_supported_version": "2.1.36"
+        },
+        "image": {
+          "version": "2.1.42",
+          "download_url": "https://example.test/sensor-2.1.42-ota.img.xz",
+          "sig_url": "https://example.test/sensor-2.1.42-ota.img.xz.sig",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "size_bytes": 100,
+          "minimum_supported_version": "2.1.36"
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "old37",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.37",
+        "board": "nanopi-zero2",
+        "ab": true,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0-rc1+",
+        "release_kernel": "7.3.0-rc1+",
+        "runtime_kernel": "7.3.0-rc1+",
+        "updater_ready": false
+      },
+      "expected": "prerequisite"
+    },
+    {
+      "name": "old36",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.36",
+        "board": "nanopi-zero2",
+        "ab": true,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0-rc1+",
+        "release_kernel": "7.3.0-rc1+",
+        "runtime_kernel": "7.3.0-rc1+",
+        "updater_ready": false
+      },
+      "expected": "prerequisite"
+    },
+    {
+      "name": "bridge-installed",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.37",
+        "board": "nanopi-zero2",
+        "ab": true,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0-rc1+",
+        "release_kernel": "7.3.0-rc1+",
+        "runtime_kernel": "7.3.0+",
+        "updater_ready": true
+      },
+      "expected": "image"
+    },
+    {
+      "name": "current",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.38",
+        "board": "nanopi-zero2",
+        "ab": true,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0+",
+        "release_kernel": "7.3.0+",
+        "runtime_kernel": "7.3.0+",
+        "updater_ready": false
+      },
+      "expected": "unchanged"
+    },
+    {
+      "name": "trial",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.37",
+        "board": "nanopi-zero2",
+        "ab": true,
+        "active": "B",
+        "default": "A",
+        "live_kernel": "7.3.0-rc1+",
+        "release_kernel": "7.3.0-rc1+",
+        "runtime_kernel": "7.3.0-rc1+",
+        "updater_ready": false
+      },
+      "expected": "blocked"
+    },
+    {
+      "name": "vendor-board",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.37",
+        "board": "airwire",
+        "ab": true,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0-rc1+",
+        "release_kernel": "7.3.0-rc1+",
+        "runtime_kernel": "7.3.0-rc1+",
+        "updater_ready": false
+      },
+      "expected": "unchanged"
+    },
+    {
+      "name": "old-unsupported",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.35",
+        "board": "nanopi-zero2",
+        "ab": true,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0-rc1+",
+        "release_kernel": "7.3.0-rc1+",
+        "runtime_kernel": "7.3.0-rc1+",
+        "updater_ready": false
+      },
+      "expected": "unchanged"
+    },
+    {
+      "name": "no-layout",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.37",
+        "board": "nanopi-zero2",
+        "ab": false,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0-rc1+",
+        "release_kernel": "7.3.0-rc1+",
+        "runtime_kernel": "7.3.0-rc1+",
+        "updater_ready": false
+      },
+      "expected": "blocked"
+    },
+    {
+      "name": "numeric-layout",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.37",
+        "board": "nanopi-zero2",
+        "ab": 1,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0-rc1+",
+        "release_kernel": "7.3.0-rc1+",
+        "runtime_kernel": "7.3.0-rc1+",
+        "updater_ready": false
+      },
+      "expected": "blocked"
+    },
+    {
+      "name": "bool-schema",
+      "context": {
+        "schema": true,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.37",
+        "board": "nanopi-zero2",
+        "ab": true,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0-rc1+",
+        "release_kernel": "7.3.0-rc1+",
+        "runtime_kernel": "7.3.0-rc1+",
+        "updater_ready": false
+      },
+      "expected": "blocked"
+    },
+    {
+      "name": "unknown-runtime",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.37",
+        "board": "nanopi-zero2",
+        "ab": true,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0-rc1+",
+        "release_kernel": "7.3.0-rc1+",
+        "runtime_kernel": null,
+        "updater_ready": false
+      },
+      "expected": "blocked"
+    },
+    {
+      "name": "mismatched-live",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.37",
+        "board": "nanopi-zero2",
+        "ab": true,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0+",
+        "release_kernel": "7.3.0-rc1+",
+        "runtime_kernel": "7.3.0-rc1+",
+        "updater_ready": false
+      },
+      "expected": "blocked"
+    },
+    {
+      "name": "incomplete-bridge",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.37",
+        "board": "nanopi-zero2",
+        "ab": true,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0-rc1+",
+        "release_kernel": "7.3.0-rc1+",
+        "runtime_kernel": "7.3.0+",
+        "updater_ready": false
+      },
+      "expected": "prerequisite"
+    },
+    {
+      "name": "unknown-bridge-completion",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.37",
+        "board": "nanopi-zero2",
+        "ab": true,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0-rc1+",
+        "release_kernel": "7.3.0-rc1+",
+        "runtime_kernel": "7.3.0+"
+      },
+      "expected": "blocked"
+    },
+    {
+      "name": "older-target-pi4",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.40",
+        "board": "raspberry-pi-4",
+        "ab": true,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0+",
+        "release_kernel": "7.3.0+",
+        "runtime_kernel": "7.3.0+",
+        "updater_ready": false
+      },
+      "expected": "unchanged"
+    },
+    {
+      "name": "older-target-trial",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.40",
+        "board": "nanopi-zero2",
+        "ab": true,
+        "active": "B",
+        "default": "A",
+        "live_kernel": "7.3.0+",
+        "release_kernel": "7.3.0+",
+        "runtime_kernel": "7.3.0+",
+        "updater_ready": false
+      },
+      "expected": "unchanged"
+    },
+    {
+      "name": "target-installed",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.42",
+        "board": "nanopi-zero2",
+        "ab": true,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0+",
+        "release_kernel": "7.3.0+",
+        "runtime_kernel": "7.3.0+",
+        "updater_ready": false
+      },
+      "expected": "unchanged"
+    },
+    {
+      "name": "source-unqualified-board",
+      "context": {
+        "schema": 1,
+        "product": "wlan-commander-sensor",
+        "installed_version": "2.1.36",
+        "board": "raspberry-pi-4",
+        "ab": true,
+        "active": "A",
+        "default": "A",
+        "live_kernel": "7.3.0-rc1+",
+        "release_kernel": "7.3.0-rc1+",
+        "runtime_kernel": "7.3.0-rc1+",
+        "updater_ready": false
+      },
+      "expected": "unchanged"
+    }
+  ]
+}

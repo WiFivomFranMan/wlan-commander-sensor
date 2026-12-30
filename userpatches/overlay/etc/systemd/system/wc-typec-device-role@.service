@@ -1,0 +1,8 @@
+[Unit]
+Description=Offer the USB host role to a USB PD host on Type-C %i
+# Started by udev (91-wc-typec-device-role.rules) when a Type-C partner appears.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wc-typec-device-role %i
+TimeoutStartSec=90

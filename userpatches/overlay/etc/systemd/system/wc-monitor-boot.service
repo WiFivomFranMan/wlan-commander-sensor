@@ -1,0 +1,22 @@
+[Unit]
+Description=Create a monitor-mode interface at boot
+# The radio must exist and the regulatory domain must be loaded first. Both come from
+# iwlwifi/iwlmld, so wait for the network stack rather than racing the module.
+After=systemd-networkd.service network.target
+Wants=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# `create`, not `up`: this makes the interface and does not scan. A scan here restarts the BE200's
+# firmware (ADVANCED_SYSASSERT), and the card comes back without 6 GHz. The scan that opens 6 GHz is
+# done later, by wc-radio-readiness or by whoever prepares a capture.
+ExecStart=/usr/local/sbin/wc-monitor create
+ExecStop=/usr/local/sbin/wc-monitor down
+# Advisory: a sensor with no monitor interface is still a usable sensor, and a failure here
+# must not mark the boot degraded or block anything else.
+SuccessExitStatus=0 1
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

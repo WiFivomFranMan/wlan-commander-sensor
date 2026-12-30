@@ -1,0 +1,16 @@
+[Unit]
+Description=Hold the CPUs at their lowest speed until the USB power source is known
+# Cubie A7Z/A7S and NanoPi Zero2 only (the script checks the device tree). Before udevd: the drivers it loads at
+# coldplug, under the kernel's default ondemand governor, drew enough to trip a phone's OTG
+# supply about 8 s into boot. wc-power-profile.service raises the speed once it knows the source.
+DefaultDependencies=no
+Before=systemd-udevd.service systemd-udev-trigger.service sysinit.target
+ConditionPathExists=/sys/devices/system/cpu/cpufreq/policy0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/wc-power-profile early
+
+[Install]
+WantedBy=sysinit.target

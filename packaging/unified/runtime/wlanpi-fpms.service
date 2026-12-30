@@ -1,0 +1,18 @@
+[Unit]
+Description=WLAN Commander front panel (WLAN Pi FPMS)
+Requires=wc-board-setup.service wc-tools.service wc-modes.service
+After=wc-board-setup.service wc-identity-setup.service wc-tools.service wc-modes.service wlanpi-core.service
+ConditionPathExists=/run/wc-board/panel
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/wc-pro-panel-bind
+ExecStart=/opt/wlanpi-fpms/bin/python -P -m fpms
+WorkingDirectory=/opt/wlanpi-fpms/share/fpms
+Environment=PYTHONPATH=/usr/local/lib/wc-unified:/opt/wlanpi-fpms/share
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

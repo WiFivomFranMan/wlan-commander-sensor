@@ -1,0 +1,70 @@
+{
+ "version": "27.1.1",
+ "files": {
+  "wc_portal.py": {
+   "repo": "packaging/unified/runtime/wc_portal.py",
+   "path": "/usr/local/lib/wc-unified/wc_portal.py",
+   "sha256": "f8df1c9915938ae2bb0256da70f142fe144c47ea7897273b6a98485a4154769b"
+  },
+  "wc_standalone_api.py": {
+   "repo": "packaging/unified/runtime/wc_standalone_api.py",
+   "path": "/usr/local/lib/wc-unified/wc_standalone_api.py",
+   "sha256": "930bbe296996574dad33e5c3f59e65b4142012d728f8a2e3dd7cd42ed48f850a"
+  },
+  "wc_reports.py": {
+   "repo": "packaging/unified/runtime/wc_reports.py",
+   "path": "/usr/local/lib/wc-unified/wc_reports.py",
+   "sha256": "e9e0efd1175f7b5c076e9c334b76840e473be7f166fcb63f2137f7dd292c521c"
+  },
+  "wc_radius_api.py": {
+   "repo": "packaging/unified/runtime/wc_radius_api.py",
+   "path": "/usr/local/lib/wc-unified/wc_radius_api.py",
+   "sha256": "d80f6b6c83be7afd8bd207cff958d72941026cdb189f5c4c59fc84eaf8c15cce"
+  },
+  "wc_spectrum.py": {
+   "repo": "packaging/unified/runtime/wc_spectrum.py",
+   "path": "/usr/local/lib/wc-unified/wc_spectrum.py",
+   "sha256": "360d56fc7a1cf81a4174b4f069f1ad9f68a39bb0300b4cda6418887cc0ab9946"
+  },
+  "wc_live_spectrum.py": {
+   "repo": "packaging/unified/runtime/wc_live_spectrum.py",
+   "path": "/usr/local/lib/wc-unified/wc_live_spectrum.py",
+   "sha256": "bc0757d35a4b60ab56e37ecacb2ae794bc3728008c48bc2536f8f738bad5b7ab"
+  },
+  "wc_usb_spectrum.py": {
+   "repo": "packaging/unified/runtime/wc_usb_spectrum.py",
+   "path": "/usr/local/lib/wc-unified/wc_usb_spectrum.py",
+   "sha256": "4634f086f9984b6b6f2e7bb18c81c59c7ad3521057d25064271bef585c87bb6c"
+  },
+  "index.html": {
+   "repo": "packaging/unified/portal/index.html",
+   "path": "/usr/share/wc-portal/index.html",
+   "sha256": "3e3122928bb70619e0ad1ba8c5c0332dcfe718a224f913d2038ec9dcb4055a0c"
+  },
+  "usb-setup-guide.html": {
+   "repo": "packaging/unified/portal/usb-setup-guide.html",
+   "path": "/usr/share/wc-portal/usb-setup-guide.html",
+   "sha256": "a60725a9e24bdb43ee24079731065bebc1412c6f4fa4594b69ec9bd2394007ee"
+  },
+  "app.js": {
+   "repo": "packaging/unified/portal/assets/app.js",
+   "path": "/usr/share/wc-portal/assets/app.js",
+   "sha256": "f6cafea5cdb308cb0b02d69deda2b392c3990030298adef7ed7b20724ba13607"
+  },
+  "style.css": {
+   "repo": "packaging/unified/portal/assets/style.css",
+   "path": "/usr/share/wc-portal/assets/style.css",
+   "sha256": "1889ff218cf47b21dcc8b790fe50e1a562a9417b79940837e9e7e3d67b09d603"
+  },
+  "expert.js": {
+   "repo": "packaging/unified/portal/assets/expert.js",
+   "path": "/usr/share/wc-portal/assets/expert.js",
+   "sha256": "b855cb3d7d2a28d59b79c8e79b3d71a1cecfaeb0f9cc9e34ec89be946a91b3ce"
+  },
+  "expert.css": {
+   "repo": "packaging/unified/portal/assets/expert.css",
+   "path": "/usr/share/wc-portal/assets/expert.css",
+   "sha256": "955e7ae0366f44affa3be34576464649c4beac33a2ff3d7e9afa9757746a82f0"
+  }
+ }
+}

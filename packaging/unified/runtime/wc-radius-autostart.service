@@ -1,0 +1,20 @@
+[Unit]
+Description=Restore an explicitly enabled WLAN Commander RADIUS engine
+After=wc-identity-setup.service network.target
+Requires=wc-identity-setup.service
+RequiresMountsFor=/data/settings/radius
+StartLimitIntervalSec=900
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+# One busy moment at a start left RADIUS off, and on a trial it sent a good update back.
+Restart=on-failure
+RestartSec=15
+# The certificate FreeRADIUS starts with before its owner sets up EAP: made here, once, not in the image.
+# A failure is FreeRADIUS's own to report, and does not keep CfreeRADIUS from starting.
+ExecStartPre=-/bin/sh -c 'test -s /data/settings/radius/packaged-eap/key.pem || exec /usr/bin/python3 /usr/local/lib/wc-unified/wc_certificates.py packaged-eap'
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_radius.py boot
+
+[Install]
+WantedBy=multi-user.target

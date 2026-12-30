@@ -1,0 +1,19 @@
+[Unit]
+Description=WLAN Commander ESP32-C5 firmware job %i
+Requires=wc-tools.service
+After=wc-tools.service
+RequiresMountsFor=/data
+
+[Service]
+Type=exec
+Environment=PYTHONPATH=/usr/local/lib/wc-unified
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_c5_updater.py worker %i
+UMask=0077
+TimeoutStopSec=15
+RuntimeMaxSec=30min
+Restart=no
+ProtectSystem=strict
+ReadWritePaths=/data /tmp /run /dev
+ProtectHome=yes
+PrivateTmp=no
+NoNewPrivileges=yes

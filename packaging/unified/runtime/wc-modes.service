@@ -1,0 +1,22 @@
+[Unit]
+Description=WLAN Commander network modes
+Requires=wc-board-setup.service wc-tools.service systemd-networkd.service
+After=wc-board-setup.service wc-tools.service systemd-networkd.service
+Before=wlanpi-core.service wlanpi-fpms.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_modes.py
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=120
+TimeoutStopSec=120
+KillMode=mixed
+RuntimeDirectory=wc-modes
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

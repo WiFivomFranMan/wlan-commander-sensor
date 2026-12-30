@@ -1,0 +1,15 @@
+#!/usr/bin/python3
+"""Persist the sensor account's password hash/aging fields, never plaintext."""
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, '/usr/local/lib/wc-unified')
+from wc_ab import atomic
+
+if os.geteuid() != 0:
+    sys.exit('wc-persist-login requires root')
+lines = [line for line in Path('/etc/shadow').read_text().splitlines() if line.startswith('wlanpi:')]
+if len(lines) != 1 or len(lines[0].split(':')) != 9:
+    sys.exit('sensor login credentials are missing or malformed')
+atomic('/data/settings/login-shadow', lines[0] + '\n')

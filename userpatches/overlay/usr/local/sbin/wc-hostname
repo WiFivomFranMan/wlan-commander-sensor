@@ -1,0 +1,28 @@
+#!/bin/bash
+# Not used on today's image: wc-board-setup names the sensor, and install-runtime.py switches this
+# service off. It belongs to the first NanoPi image.
+#
+# It makes a name from the board's serial number (WC-nanopi-<last 3 characters>). That has to
+# happen on the board: on the build computer every image would get the same name.
+set -eu
+
+SERIAL_FILE=/proc/device-tree/serial-number
+[ -r "$SERIAL_FILE" ] || exit 0
+
+SUF="$(tr -d '\0\n' < "$SERIAL_FILE" | tail -c 3)"
+[ -n "$SUF" ] || exit 0
+
+NEW="WC-nanopi-${SUF}"
+CUR="$(cat /etc/hostname 2>/dev/null || true)"
+[ "$CUR" = "$NEW" ] && exit 0
+
+echo "$NEW" > /etc/hostname
+hostnamectl set-hostname "$NEW" 2>/dev/null || hostname "$NEW"
+
+# Keep /etc/hosts in step, or sudo logs "unable to resolve host" on every call and
+# avahi can publish a name that no longer resolves locally.
+if grep -qE '^127\.0\.1\.1' /etc/hosts; then
+    sed -i "s/^127\.0\.1\.1.*/127.0.1.1\t${NEW}/" /etc/hosts
+else
+    printf '127.0.1.1\t%s\n' "$NEW" >> /etc/hosts
+fi

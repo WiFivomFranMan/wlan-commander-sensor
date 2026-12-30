@@ -1,0 +1,18 @@
+[Unit]
+Description=Optional Commander dashboards (monitoring add-on)
+Requires=opt-wc\x2dmonitoring.mount wc-prometheus.service
+After=opt-wc\x2dmonitoring.mount wc-prometheus.service network.target
+RequiresMountsFor=/data/monitoring/grafana
+
+[Service]
+User=grafana
+Group=grafana
+ExecStart=/opt/wc-monitoring/grafana/bin/grafana server --homepath=/opt/wc-monitoring/grafana --config=/data/monitoring/grafana/grafana.ini
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/data/monitoring/grafana
+MemoryMax=512M
+CPUQuota=25%

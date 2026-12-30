@@ -1,0 +1,26 @@
+[Unit]
+Description=State radio identity, regulatory unlock and tunable channels for WLAN Commander
+Documentation=file:///usr/local/lib/wc-unified/wc_radio_readiness.py
+# After the radios have interfaces, the saved country is applied and the resource broker
+# (the session lock) is up. Ordering only: a failure of any of these must not stop this.
+After=wc-board-setup.service wc-settings.service wc-tools.service wc-monitor-boot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_radio_readiness.py
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Background work: last in line for CPU and disk, never on the critical path of a capture.
+Nice=19
+CPUSchedulingPolicy=batch
+IOSchedulingClass=idle
+MemoryHigh=64M
+# Live state only: the root and /data are read-only to this unit, so it cannot wear flash.
+ProtectSystem=strict
+ReadWritePaths=/run
+ProtectHome=yes
+PrivateTmp=yes
+# Debounce (<=20 s) + settle + per radio: scans <=25 s and tuning <=20 s.
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

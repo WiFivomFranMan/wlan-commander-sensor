@@ -1,0 +1,14 @@
+[Unit]
+Description=Sample local health and reconcile expired Orb pauses
+Requires=wc-console-boot.service
+After=wc-console-boot.service
+RequiresMountsFor=/data
+
+[Service]
+Type=oneshot
+# One interpreter: the sampler reconciles Orb in-process (wc_console imports
+# wc_orb already), which was a second start-up and import set every 15 s.
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_console.py sample
+UMask=0077
+Nice=10
+TimeoutStartSec=45

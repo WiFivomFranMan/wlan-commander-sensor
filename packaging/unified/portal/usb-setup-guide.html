@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#08111f">
+  <title>Set up over USB | WLAN Commander</title>
+  <link rel="icon" href="/assets/wc-logo.png">
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <main class="guide-main">
+    <header class="guide-header">
+      <a href="/">← Back to Commander</a>
+      <div class="brand"><img src="/assets/wc-logo.png" alt=""><span>WLAN Commander</span></div>
+      <h1>Set up a sensor over USB</h1>
+      <p class="muted">Use the WLAN Commander app on a phone, or a browser on a computer. A direct USB data connection loads the one-time code; you choose one password for the website and SSH.</p>
+    </header>
+
+    <section class="card guide-card" aria-labelledby="steps-title">
+      <h2 id="steps-title">Phone app</h2>
+      <ol class="guide-steps">
+        <li>Switch the sensor on. Connect its USB data port to the unlocked phone with a data-capable cable. Do not hold Reset or put the device in flash mode.</li>
+        <li>Open WLAN Commander and go to <strong>Devices</strong>. A new sensor may appear as <strong>Unidentified USB sensor</strong> until setup finishes.
+          <ul>
+            <li><strong>iPhone or iPad:</strong> tap <strong>Add</strong> on the sensor’s row at <code>198.18.42.1</code>. On <strong>Add Found Sensor</strong>, the app reads the one-time code over USB automatically.</li>
+            <li><strong>Android:</strong> tap <strong>Add sensor</strong> (<strong>+</strong>), enter <code>198.18.42.1</code> as the <strong>Address</strong>, and tap <strong>Read USB setup code</strong>.</li>
+          </ul>
+        </li>
+        <li>Keep the username <code>wlanpi</code> and enter a new <strong>Password</strong>. Eight characters is the minimum; 12 or more is recommended because this password also protects SSH and the sensor’s website.</li>
+        <li>Tap <strong>Set up sensor over USB</strong>. Wait for <strong>Setup complete. Save and connect to this sensor.</strong>, then tap <strong>Save</strong> (iPhone or iPad) or <strong>Save &amp; test</strong> (Android). If asked to identify the sensor, choose <strong>Use this sensor</strong>.</li>
+        <li>The sensor should show as connected in <strong>Devices</strong>. Open its details to check the hostname, radios and health.</li>
+      </ol>
+      <p class="notice">If the USB sensor does not appear, check power and try a data-capable cable. A browser or certificate-warning bypass is not needed for setup in the app.</p>
+    </section>
+
+    <section class="card guide-card" aria-labelledby="browser-steps-title">
+      <h2 id="browser-steps-title">Browser on a computer</h2>
+      <ol class="guide-steps">
+        <li>Switch the sensor on, then connect its USB data port directly to the computer with a data-capable cable. Keep any separate power supply connected. Do not use flash mode.</li>
+        <li>Wait for the <strong>Unified Sensor</strong> USB network interface to appear, then open <a href="https://198.18.42.1/">https://198.18.42.1/</a>. The browser warns that the connection is not private, because the sensor made its own certificate. That is normal here: choose to continue. To be sure, compare the certificate’s SHA-256 fingerprint with the one in <code>WC-SETUP.TXT</code> on the sensor’s card.</li>
+        <li>On <strong>Set up your sensor</strong>, the page says that the code was loaded over the direct USB connection. If it did not, check the cable. Without USB, the code is on the sensor’s screen, or in <code>WC-SETUP.TXT</code> on its card.</li>
+        <li>Choose a password of at least eight characters, without a colon (:), enter it twice, and select <strong>Set password and open Commander</strong>. Use a longer passphrase when possible: this password protects both the website and SSH for the <code>wlanpi</code> account.</li>
+        <li>Confirm that the dashboard opens. Later, use the same account to sign in at the sensor's Ethernet hostname or IP address. The one-time setup code stops working as soon as setup completes.</li>
+      </ol>
+      <p class="notice">Each sensor has a different USB MAC address, but all use <code>198.18.42.1</code>. Connect only one WLAN Commander sensor to the same computer by USB at a time; use Ethernet to manage multiple sensors together.</p>
+    </section>
+
+    <section class="guide-gallery" aria-label="iPhone setup screenshots">
+      <figure class="card guide-card">
+        <img src="/assets/guide/usb-setup-iphone.png" alt="iPhone USB setup form with the password field and the button Set up sensor over USB" width="1206" height="2622" loading="lazy">
+        <figcaption>Enter the new password under Authentication, then tap <strong>Set up sensor over USB</strong>.</figcaption>
+      </figure>
+      <figure class="card guide-card">
+        <img src="/assets/guide/usb-connected-iphone.png" alt="Connected USB sensor details screen showing live system information" width="1206" height="2077" loading="lazy">
+        <figcaption>After saving, the sensor details screen shows a connected session and live system information.</figcaption>
+      </figure>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,6 @@
+# The login may use sudo without a password, as on WLAN Pi OS. The apps and scripts made for that
+# system count on it: `sudo -n` fails at once when a password is needed.
+#
+# So whoever can sign in as wlanpi is root. That is why there is no default password: the first
+# start makes a random one, and the owner chooses their own during setup.
+wlanpi ALL=(ALL:ALL) NOPASSWD: ALL

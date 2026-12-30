@@ -1,0 +1,18 @@
+#!/bin/sh
+# Use the verified runtime profile rather than CPU-brand heuristics.
+case "$(cat /run/wc-board/board 2>/dev/null)" in
+    wlanpi-go) model=Go ;;
+    wlanpi-pro) model=Pro ;;
+    raspberry-pi-4) model=R4 ;;
+    raspberry-pi-5) model=R5 ;;
+    nanopi-zero2) model='NanoPi Zero2' ;;
+    radxa-cubie-a7z) model='Cubie A7Z' ;;
+    radxa-cubie-a7s) model='Cubie A7S' ;;
+    radxa-dragon-q8b) model='Dragon Q8B' ;;
+    raspberry-pi-cm4) model=CM4 ;;
+    *) model='Unknown platform' ;;
+esac
+case "${1:-}" in
+    -b|--brief) printf '%s\n' "$model" ;;
+    *) printf 'Model:                WLAN Pi %s\n' "$model" ;;
+esac

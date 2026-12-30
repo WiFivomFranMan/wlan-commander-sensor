@@ -1,0 +1,33 @@
+[Match]
+Name=usb0
+
+# Usually nothing is plugged in at boot.
+[Link]
+RequiredForOnline=no
+
+# The address and DHCP server must be ready before a host appears, hence no carrier needed.
+[Network]
+Address=198.18.42.1/24
+ConfigureWithoutCarrier=yes
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+DHCPServer=yes
+
+# .9 to .19. No DNS and no router: a phone must keep using its own internet connection.
+[DHCPServer]
+PoolOffset=9
+PoolSize=11
+EmitDNS=no
+EmitRouter=no
+
+# The setup code is given to whoever is on this cable. Answers to its addresses leave here, also when
+# another network uses the same ones or offers a route to them.
+[RoutingPolicyRule]
+To=198.18.42.0/24
+Table=19842
+Priority=100
+
+[Route]
+Destination=198.18.42.0/24
+Scope=link
+Table=19842

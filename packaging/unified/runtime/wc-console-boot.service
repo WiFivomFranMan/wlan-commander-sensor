@@ -1,0 +1,17 @@
+[Unit]
+Description=Restore Commander monitoring choices and persistent Orb identity
+Requires=wc-identity-setup.service
+After=wc-identity-setup.service network.target
+Before=wc-portal.service
+RequiresMountsFor=/data
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/wc-unified/wc_console.py boot
+# Stops before /data is unmounted, so the shutdown breadcrumb is durable.
+ExecStop=/usr/bin/python3 /usr/local/lib/wc-unified/wc_console.py shutdown
+RemainAfterExit=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
