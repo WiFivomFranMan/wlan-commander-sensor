@@ -21,6 +21,7 @@ It belongs to sensor version **27.1.1**, a stable version.
 | **download the image for the memory card** | **[wlancommander.com/downloads](https://wlancommander.com/downloads/)**: always the current version and the right file |
 | get a checksum or the sources of an image | [Releases](https://github.com/WiFivomFranMan/wlan-commander-sensor/releases). For a new card take the file ending in `-factory.img.xz`; `-ota` is only for updates |
 | build one and make it do something new | below, and [class/](class/README.md) |
+| print a case for the NanoPi Zero2 | [hardware/nanopi-zero2-magsafe-case/](hardware/nanopi-zero2-magsafe-case/README.md), with files for Bambu Studio |
 | report a fault or send a change | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | let my AI work with this repository | it reads [AGENTS.md](AGENTS.md) by itself. Start it in this folder |
 | find the small ESP32 boards | [wlan-commander-esp32](https://github.com/WiFivomFranMan/wlan-commander-esp32) |
@@ -45,7 +46,7 @@ the exact parts, the pictures and the other boards.
 SMA and RP-SMA screw together but don't connect. Look inside: leads and antennas must both be RP-SMA.
 
 ## Put your own change on it
-Get this repository first (about 2.3 MB):
+Get this repository first (about 8.5 MB):
 ```
 git clone --depth 1 https://github.com/WiFivomFranMan/wlan-commander-sensor
 cd wlan-commander-sensor

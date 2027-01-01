@@ -8,7 +8,7 @@ Python on the laptop is not needed. Only made-up data is used here.
 
 **Do this at home, not on the hotel's Wi-Fi:** install the AI (130 to 330 MB) and sign in, and look whether git is there: type
 `git --version`. No version number? Mac: a window offers Apple's "command line developer tools", press Install (a large download).
-Windows: `winget install Git.Git`, then open a new terminal. Ubuntu: `sudo apt install git`. This repository itself is only 2.3 MB.
+Windows: `winget install Git.Git`, then open a new terminal. Ubuntu: `sudo apt install git`. This repository itself is only about 8.5 MB.
 After that, only the AI needs internet. Every command below works without it.
 
 ## 0. Once: the folder, a short name, no password

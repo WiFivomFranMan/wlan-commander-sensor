@@ -2,6 +2,7 @@
 | Part | Licence |
 |---|---|
 | Everything not named below | MIT, [LICENSE](LICENSE) |
+| `hardware/nanopi-zero2-magsafe-case/` (printed case) | CC BY 4.0, [LICENSE](hardware/nanopi-zero2-magsafe-case/LICENSE) |
 | `vendor/wlanpiplus/source-codes/kali-arm/`, except the file below (updater) | GPL-2.0, [LICENSE](vendor/wlanpiplus/source-codes/kali-arm/LICENSE) |
 | `vendor/wlanpiplus/source-codes/kali-arm/bsp/scripts/wc-go-device-info.sh` | BSD-3-Clause, WLAN Pi, [LICENSE.wlanpi](vendor/wlanpiplus/packaging/ab/LICENSE.wlanpi) |
 | `packaging/unified/portal/console/` | MIT, with React, React DOM and Scheduler (MIT, Facebook) inside: [THIRD-PARTY-NOTICES.txt](packaging/unified/portal/console/THIRD-PARTY-NOTICES.txt) |
