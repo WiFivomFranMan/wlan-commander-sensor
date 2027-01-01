@@ -1,0 +1,4 @@
+# Needed to build the parts
+manifold3d==3.5.5
+numpy==2.6.0
+svgelements==1.9.6

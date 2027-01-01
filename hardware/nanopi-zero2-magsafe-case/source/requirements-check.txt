@@ -1,0 +1,5 @@
+# Only for "check.py compare"
+-r requirements.txt
+trimesh==5.2.6
+scipy==1.18.1
+rtree==1.4.1

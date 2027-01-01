@@ -24,6 +24,8 @@ A case for a NanoPi Zero2 in its metal housing, with a Wi-Fi card and two antenn
 | [`stl/sma-sleeve-small.stl`](stl/sma-sleeve-small.stl), [`stl/sma-sleeve-large.stl`](stl/sma-sleeve-large.stl) | Sleeves that hold the antenna connectors. Print two of the size that fits yours |
 | [`stl/shell-two-colour-body.stl`](stl/shell-two-colour-body.stl), [`stl/shell-two-colour-logo.stl`](stl/shell-two-colour-logo.stl) | The shell with the logo, two parts in two colours. Load both together as one object |
 
+**Want to change it?** The [source](source/README.md) builds these parts from named sizes: make the walls higher, move a hole, add your own logo. It also has instructions for AI assistants.
+
 ## You also need
 
 - 1 magnet ring for MagSafe, about 56 mm outside, 47 mm inside, 4.0 mm thick
