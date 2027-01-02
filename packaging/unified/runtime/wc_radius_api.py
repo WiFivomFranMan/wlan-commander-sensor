@@ -110,8 +110,8 @@ def session_action(identifier, action, connection_token, attrs):
     if bound_id and connection.get('connection_id') != bound_id:
         raise ValueError('Selected RadSec connection differs from this session\'s recorded TLS connection')
     # A controller may kick the phone without forwarding Accounting Stop. In
-    # that case the row still looks active, but repeating Disconnect against
-    # the already gone session can crash this lab SmartZone build.
+    # that case the row still looks active, so a second Disconnect for a
+    # session that is already gone is refused.
     if action == 'disconnect' and any(
         run.get('metadata', {}).get('action') == 'disconnect' and
         run.get('metadata', {}).get('session_id') == identifier
